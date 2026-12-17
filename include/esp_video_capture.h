@@ -1,0 +1,171 @@
+#ifndef ESP_VIDEO_CAPTURE_H
+#define ESP_VIDEO_CAPTURE_H
+
+#include <string.h>
+#include <sys/param.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "lwip/sockets.h"
+#include "lwip/netdb.h"
+#include "esp_system.h"
+#include "esp_camera.h"
+
+// ----- ĐỊNH NGHĨA CHÂN SỐ CHO BO MẠCH ESP32-S3-CAM (camera OV2640) -----
+// Pinout chuẩn board ESP32-S3 CAM (giống ESP32-S3-EYE): camera OV2640
+// nối trực tiếp, không có chân PWDN/RESET riêng.
+#define PWDN_GPIO_NUM     -1
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM     15
+#define SIOD_GPIO_NUM      4
+#define SIOC_GPIO_NUM      5
+#define Y9_GPIO_NUM       16   // D7
+#define Y8_GPIO_NUM       17   // D6
+#define Y7_GPIO_NUM       18   // D5
+#define Y6_GPIO_NUM       12   // D4
+#define Y5_GPIO_NUM       10   // D3
+#define Y4_GPIO_NUM        8   // D2
+#define Y3_GPIO_NUM        9   // D1
+#define Y2_GPIO_NUM       11   // D0
+#define VSYNC_GPIO_NUM     6
+#define HREF_GPIO_NUM      7
+#define PCLK_GPIO_NUM     13
+
+#define FRAME_READY_BIT    BIT0
+
+// Định nghĩa cấu trúc đối tượng VideoCapture
+typedef struct {
+    bool is_opened;
+    camera_config_t config;
+} esp_video_capture_t;
+
+/* ============================================================================
+ * CẤU HÌNH CAMERA CÓ THỂ CHỈNH TỪ XA (TCP control channel, lệnh "CFG k=v ...")
+ * Mọi trường đều là int để có thể duyệt bảng key -> offset một cách tổng quát.
+ * ========================================================================== */
+typedef struct {
+    int brightness;      // -2 .. 2
+    int contrast;        // -2 .. 2
+    int saturation;      // -2 .. 2
+    int sharpness;       // -2 .. 2
+    int ae_level;        // -2 .. 2
+    int denoise;         //  0 .. 8
+    int quality;         //  0 .. 63  (số càng nhỏ JPEG càng nét / càng nặng)
+    int framesize;       //  0 .. 13  (framesize_t, xem bảng FRAMESIZE_*)
+    int gainceiling;     //  0 .. 6   (gainceiling_t: 2X .. 128X)
+    int wb_mode;         //  0 .. 4   (0 auto, 1 nắng, 2 mây, 3 văn phòng, 4 đèn)
+    int effect;          //  0 .. 6   (0 none, 1 âm bản, 2 trắng đen, ...)
+    int hmirror;         //  0 / 1
+    int vflip;           //  0 / 1
+    int aec;             //  1 = auto exposure, 0 = thủ công (dùng aec_value)
+    int agc;             //  1 = auto gain,     0 = thủ công (dùng agc_gain)
+    int aec_value;       //  0 .. 1200 (chỉ có hiệu lực khi aec = 0)
+    int agc_gain;        //  0 .. 30   (chỉ có hiệu lực khi agc = 0)
+    int bpc;             //  0 / 1  black pixel correction
+    int wpc;             //  0 / 1  white pixel correction
+    int lenc;            //  0 / 1  lens shading correction
+    int raw_gma;         //  0 / 1  gamma RAW
+    int aec2;            //  0 / 1  alternate DSP AEC mode (OV2640 CTRL0 bit6 via set_aec2)
+    /* Experimental OV2640 low-light timing (app note 4.2 + 14):
+     * clkdiv 0..7 -> CLK = XVCLK*2/(clkdiv+1); night 0=off, 1..3 = dummy-frame
+     * control COM1[7:6] = 01/10/11 (allow 1/3/7 dummy frames). */
+    int clkdiv;
+    int night;
+    /* OV2640 banding filter (COM8 bit5) + REG0C:
+     * 0 = off; 1 = auto 50/60Hz (REG0C=0x3A), removes AC light banding. */
+    int banding;
+    /* 1 .. 30: tốc độ GỬI frame (nhịp capture khi có client).
+     * OV2640 không có thanh ghi trần phơi sáng theo FPS -> STAT báo maxexp=0. */
+    int fps;
+    /* Cửa sổ RAW trên cảm biến (digital zoom): cắt bỏ viền trái/phải/trên/dưới,
+     * tính theo pixel của khung ra (resolution). Phần còn lại được DSP phóng
+     * to đúng bằng resolution nên kích thước ảnh JPEG không đổi.
+     * Giới hạn: mỗi cạnh <= résolution tương ứng (Right default = width,
+     * Bottom default = height). Crop đến mức cửa sổ RAW = 0 px thì ảnh
+     * degenerate — người dùng tự chịu trách nhiệm giá trị. */
+    int crop_left;
+    int crop_right;
+    int crop_top;
+    int crop_bottom;
+} cam_config_t;
+
+// Giá trị mặc định ban đầu (gọi 1 lần trong app_main trước khi tạo task)
+void camera_config_defaults(void);
+
+// Lấy bản copy cấu hình hiện tại (thread-safe)
+void camera_config_get(cam_config_t *dst);
+
+// Ghi cấu hình mới + đánh dấu "dirty"; task capture sẽ tự áp dụng vào sensor
+void camera_config_set(const cam_config_t *src);
+
+// Task capture gọi hàm này mỗi vòng lặp: trả về true nếu có cấu hình mới cần áp dụng
+bool camera_config_take_pending(cam_config_t *dst);
+
+/* Số liệu đo được ở task capture (dùng cho lệnh "STAT" của kênh điều khiển).
+ * Cho biết thời gian phơi sáng thật của cảm biến: khi trời tối, AEC tự tăng
+ * exposure lên hàng trăm ms -> FPS tụt mạnh dù mạng vẫn nhanh. */
+typedef struct {
+    uint32_t frames;      // tổng số frame đã capture từ lúc boot
+    uint32_t invalid;     // số frame bị bỏ vì không có marker JPEG SOI (0xFFD8)
+    uint32_t fps_x10;     // fps capture đo trong cửa sổ 10 giây gần nhất, nhân 10
+    uint32_t last_len;    // kích thước JPEG của frame gần nhất (byte)
+    int      exposure;    // 0x3500/0x3501/0x3502 (đơn vị dòng)
+    int      aec_max;     // trần phơi sáng 0x3A02/0x3A03 (dòng), suy ra từ fps
+    int      gain;        // 0x350A/0x350B (thô, 1x = 16)
+    int      ae_manual;   // giá trị thanh ghi 0x3503
+    int      out_w;       // chiều rộng khung đang áp dụng (sau khi kẹp tỉ lệ)
+    int      out_h;       // chiều cao khung đang áp dụng
+    uint32_t heap_free;
+    uint32_t heap_min;
+    uint32_t psram_free;
+} cam_stats_t;
+
+void camera_stats_get(cam_stats_t *dst);
+
+/* ============================================================================
+ * HÀNG ĐỢI FRAME KHÔNG COPY (zero-copy publish)
+ *
+ * Task capture chép JPEG đúng MỘT lần vào slot PSRAM và ghi luôn header
+ * [uint32 len] ở 4 byte đầu. Task mạng chỉ nhận con trỏ tới slot và gửi thẳng
+ * bằng send_all() — không còn lần memcpy thứ hai như thiết kế cũ.
+ *
+ *   camera_frame_acquire(&ref, last_seq) -> true: giữ slot (không bị ghi đè)
+ *   send_all(sock, ref.data, ref.total)
+ *   camera_frame_release(&ref)           -> trả slot cho capture
+ *
+ * Nếu link chậm, capture bỏ frame mới (không có slot trống) thay vì chặn
+ * DMA/cảm biến — link yếu không làm treo pipeline.
+ * ========================================================================== */
+typedef struct {
+    uint8_t *data;     // [4 byte len][JPEG] — gửi trực tiếp được
+    size_t   total;    // 4 + JPEG length
+    uint32_t seq;      // số thứ tự frame (dùng để bỏ frame cũ)
+} cam_frame_ref_t;
+
+bool camera_frame_acquire(cam_frame_ref_t *out, uint32_t last_seq);
+void camera_frame_release(cam_frame_ref_t *ref);
+
+/* Báo cho task capture biết có client đang xem hay không:
+ *   active = true  -> chạy đúng FPS đặt trên UI
+ *   active = false -> chạy 1 fps (tiết kiệm điện, giảm nóng cảm biến) */
+void camera_set_stream_active(bool active);
+bool camera_stream_active(void);
+
+/* Camera đã khởi tạo thành công chưa. Task capture tự thử lại mỗi 5 giây nếu
+ * lỗi, nên mạng/UI vẫn chạy bình thường khi camera hỏng hoặc chưa cắm. */
+bool camera_is_ready(void);
+
+/* Trạng thái sức khoẻ camera: +1 = init OK, -1 = đang lỗi/chưa init.
+ * Task mạng so sánh liên tục và đẩy "EVT cam=ok|fail" xuống PC khi đổi. */
+int camera_health(void);
+
+// Khai báo các hàm tương tác chuẩn VideoCapture
+bool video_capture_is_opened(esp_video_capture_t* cap);
+bool video_capture_read(esp_video_capture_t* cap, camera_fb_t** frame);
+void video_capture_release_frame(esp_video_capture_t* cap, camera_fb_t* frame);
+void video_capture_close(esp_video_capture_t* cap);
+
+bool camera_init(esp_video_capture_t* cap);
+void camera_capture_individual_task(void *pvParameters) ;
+
+#endif // ESP_VIDEO_CAPTURE_H
