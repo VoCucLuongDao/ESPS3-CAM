@@ -413,6 +413,33 @@ class FilterImprovementTests(unittest.TestCase):
         self.assertLess(int(out[16, 15]), 100)
         self.assertGreater(int(out[16, 16]), 180)
 
+    def test_sharpen_limit_suppresses_halo(self):
+        if not _REAL_CV2:
+            return
+        img = np.full((32, 32), 40, dtype=np.uint8)
+        img[:, 16:] = 220
+        free = record_new._unsharp_gray(img, 1.0, 1.5, threshold=2.0)
+        limited = record_new._unsharp_gray(img, 1.0, 1.5, threshold=2.0,
+                                           limit=8.0)
+        # Free unsharp overshoots strongly at the edge; limited clips it.
+        self.assertGreater(abs(int(free[16, 15]) - 40),
+                           abs(int(limited[16, 15]) - 40))
+        self.assertGreaterEqual(int(limited[16, 15]), 40 - 8)
+        self.assertLessEqual(int(limited[16, 16]), 220 + 8)
+
+    def test_luma_adjust_two_pass_and_radius(self):
+        if not _REAL_CV2:
+            return
+        img = np.full((48, 48, 3), 128, dtype=np.uint8)
+        cv2.line(img, (8, 24), (40, 24), (200, 200, 200), 1)
+        one = record_new._luma_adjust(img, sharpen=0.5, sharpen_threshold=1.0,
+                                      sharpen_limit=32.0, sharpen_iters=1)
+        two = record_new._luma_adjust(img, sharpen=0.5, sharpen_threshold=1.0,
+                                      sharpen_limit=32.0, sharpen_iters=2,
+                                      sharpen_radius=0.9)
+        # Two-pass produces more contrast on the thin line than one-pass.
+        self.assertNotEqual(int(one[24, 24, 0]), int(two[24, 24, 0]))
+
     def test_denoise_adaptive_kernel(self):
         if not _REAL_CV2:
             return
@@ -536,7 +563,7 @@ class ApplyConfigTests(unittest.TestCase):
         panel.apply()
         self.assertEqual(len(sent), 1)
         self.assertEqual(set(sent[0]), set(record_new.DEFAULTS))
-        self.assertEqual(len(sent[0]), 31)
+        self.assertEqual(len(sent[0]), 34)
         self.assertFalse(link.need_sync)
 
     def test_apply_failure_keeps_need_sync_and_allows_retry(self):

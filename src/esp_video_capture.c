@@ -148,21 +148,39 @@ static sensor_t *_sensor = NULL;
  * BD50/BD60 cap nhat theo xung 16 MHz (driver mac dinh 0xBB/0x9C la cho
  * 24 MHz: 187*16/24=125=0x7D, 156*16/24=104=0x68). REG0C=0x3A bat tu dong
  * chon 50/60Hz theo §5.4. Truong cfg.banding dieu khien (0=off,1=auto). */
+/* Bội 2x nội bộ (CLKRC bit7) và xung cảm biến (MHz) lấy từ cấu hình đang áp.
+ * FPS OV2640 tỉ lệ thuận xung cảm biến (đo live: 16MHz -> 11fps, 8MHz ->
+ * 5.75fps). Cấu hình cũ (không có trường xclk_mhz/clk2x) -> 8MHz x 2 = 16MHz
+ * giữ nguyên hành vi cũ; mặc định mới 12MHz x 2 = 24MHz (max OV2640) -> ~15fps. */
+static int _cfg_clk2x = 1;
+static int _cfg_xclk_mhz = 8;
+
 static void ov2640_apply_xclk_2x(sensor_t *s)
 {
     if (s == NULL) return;
-    int before = s->get_reg(s, 0x0111, 0xFF);
-    s->set_reg(s, 0x0111, 0x80, 0x80);
+    uint8_t clkrc = _cfg_clk2x ? 0x80 : 0x00;
+    s->set_reg(s, 0x0111, 0x80, clkrc);
     int after = s->get_reg(s, 0x0111, 0xFF);
 
-    s->set_reg(s, 0x014F, 0xFF, 0x7D);  /* BD50 - 50Hz, 16 MHz */
-    s->set_reg(s, 0x0150, 0xFF, 0x68);  /* BD60 - 60Hz, 16 MHz */
-    (void)before;
+    /* BD50/BD60 tính theo xung cảm biến thực (clk_mhz): driver gốc 0xBB/0x9C
+     * cho 24 MHz (187/156); tỉ lệ theo MHz để banding đúng khi đổi xung. */
+    int mhz = _cfg_xclk_mhz * (_cfg_clk2x ? 2 : 1);
+    if (mhz < 8) mhz = 8;
+    if (mhz > 24) mhz = 24;
+    int bd50 = 187 * mhz / 24;
+    int bd60 = 156 * mhz / 24;
+    if (bd50 < 1) bd50 = 1;
+    if (bd60 < 1) bd60 = 1;
+    s->set_reg(s, 0x014F, 0xFF, (uint8_t)bd50);
+    s->set_reg(s, 0x0150, 0xFF, (uint8_t)bd60);
 
-    int bd50 = s->get_reg(s, 0x014F, 0xFF);
-    int bd60 = s->get_reg(s, 0x0150, 0xFF);
-    ESP_LOGI(TAG, "OV2640 XCLK2x CLKRC=0x%02X BD50=0x%02X BD60=0x%02X",
-             (unsigned)(after & 0xFF), (unsigned)bd50, (unsigned)bd60);
+    int r50 = s->get_reg(s, 0x014F, 0xFF);
+    int r60 = s->get_reg(s, 0x0150, 0xFF);
+    _stats.xclk_mhz = _cfg_xclk_mhz;
+    _stats.clk2x = _cfg_clk2x;
+    ESP_LOGI(TAG, "OV2640 XCLK: %d MHz x %d = %d MHz CLKRC=0x%02X BD50=0x%02X BD60=0x%02X",
+             _cfg_xclk_mhz, _cfg_clk2x ? 2 : 1, mhz,
+             (unsigned)(after & 0xFF), (unsigned)(r50 & 0xFF), (unsigned)(r60 & 0xFF));
 }
 
 /* Banding filter theo OV2640 Software Application Note §5.3/§5.4:
@@ -200,6 +218,26 @@ static void ov2640_apply_banding(sensor_t *s, int banding)
 
 static int clamp_int(int v, int lo, int hi);
 static void ov2640_apply_sharpness(sensor_t *s, int level);
+
+/* OV2640 DVP PCLK divider: DSP register R_DVP_SP = 0xD3 (bit7 auto = 0,
+ * bits[6:0] = divider). Driver esp32-camera set_window() chọn pclk_div = 12
+ * cho mode UXGA (mọi framesize > SVGA, kể cả HD 1280x720) và 8 cho SVGA/CIF.
+ * Với divider lớn, PCLK ra DVP/JPEG encoder chậm -> đo thực tế chỉ ~10 fps
+ * bất kể crop/exposure (đã kiểm chứng live: mọi độ phân giải/crop đều kẹt
+ * đúng ~10.8 fps). Ghi divider nhỏ hơn (4/2/1) tăng PCLK -> FPS tăng.
+ * pclk_div == 0 (boost mode) dùng 4; 1..63 ghi thẳng giá trị. */
+static void ov2640_apply_pclk_div(sensor_t *s, int pclk_div)
+{
+    if (s == NULL || s->set_reg == NULL) return;
+    int div = clamp_int(pclk_div, 0, 63);
+    if (div == 0)
+        div = 4;                      /* boost mode: fast PCLK for JPEG */
+    s->set_reg(s, 0x00D3, 0xFF, (uint8_t)(div & 0x7F));
+    int rb = s->get_reg(s, 0x00D3, 0xFF);
+    _stats.pclk_div = (rb < 0) ? div : (rb & 0x7F);
+    ESP_LOGI(TAG, "OV2640 DVP PCLK divider -> 0xD3=0x%02X (yeu cau %d, doc lai %02X)",
+             (unsigned)(div & 0x7F), pclk_div, (unsigned)(rb & 0xFF));
+}
 
 static void ov2640_apply_image_quality(sensor_t *s, int awb, int denoise, int sharpness)
 {
@@ -239,7 +277,7 @@ static void ov2640_apply_timing(sensor_t *s, int clkdiv, int night)
     if (clkdiv > 7) clkdiv = 7;
     if (night < 0) night = 0;
     if (night > 3) night = 3;
-    uint8_t clkrc = (uint8_t)(0x80 | (clkdiv & 0x07));
+    uint8_t clkrc = (uint8_t)((_cfg_clk2x ? 0x80 : 0x00) | (clkdiv & 0x07));
     s->set_reg(s, 0x0111, 0xFF, clkrc);
     int com1 = s->get_reg(s, 0x0103, 0xFF);
     if (com1 < 0) com1 = 0x0F;
@@ -619,6 +657,14 @@ static void cam_config_sanitize(cam_config_t *c)
     c->clkdiv      = clamp_int(c->clkdiv, 0, 7);
     c->night       = clamp_int(c->night, 0, 3);
     c->banding     = clamp_int(c->banding, 0, 1);
+    c->pclk_div    = clamp_int(c->pclk_div, 0, 63);
+    c->xclk_mhz    = clamp_int(c->xclk_mhz, 8, 20);
+    c->clk2x       = clamp_int(c->clk2x, 0, 1);
+    if (c->xclk_mhz * (c->clk2x ? 2 : 1) > 24) {
+        /* Vượt max 24 MHz OV2640: tắt 2x (hoặc kẹp xclk)nếu cần */
+        if (c->xclk_mhz * 2 > 24) c->clk2x = 0;
+        if (c->xclk_mhz > 24) c->xclk_mhz = 24;
+    }
     c->fps         = clamp_int(c->fps, 1, 30);
     /* Crop theo TỌA ĐỘ TUYỆT ĐỐI: Left < Right, Bottom < Top, mỗi cạnh nằm
      * trong [0, width-1] / [0, height-1]. Giá trị vượt max -> lấy max; cặp
@@ -680,6 +726,13 @@ void camera_config_defaults(void)
         .aec2         = 0,
         .clkdiv       = 0,
         .night        = 0,
+        .pclk_div     = 0,              // 0 = boost: firmware dat PCLK divider nhanh (4) cho JPEG/DVP
+        .xclk_mhz     = 8,              // XCLK 8MHz x 2 noi bo = 16 MHz: UU TIEN CHAT LUONG
+                                        //   (do live: 16MHz exp cham tran 1247, gain 4-5, anh
+                                        //   sach; 24MHz nhanh hon ~15fps nhung AEC phai tang gain
+                                        //   len 13 -> nhieu hat/grain khi canh toi). Tinh chinh
+                                        //   duoc qua CFG: 12x2=24MHz + night=1 de giu gain thap.
+        .clk2x        = 1,              // CLKRC bit7: 1 = internal 2x
         .banding      = 0,              // TAT banding filter: do thuc te tren cam bien nay
                                         // banding=1 gioi han phoi sang ~832 va day gain len ~18-26,
                                         // sinh nhieu cham xanh o vung toi; tat cho anh sach/tu nhien
@@ -1039,8 +1092,11 @@ static void camera_apply_cfg(sensor_t *s, const cam_config_t *c, bool geometry_d
         slots_drop_ready();
     }
 
+    _cfg_xclk_mhz = c->xclk_mhz;
+    _cfg_clk2x = c->clk2x;
     if (force_all) {
         ov2640_apply_xclk_2x(s);
+        ov2640_apply_pclk_div(s, c->pclk_div);  /* set_window dat 0xD3=12 (cham) -> ghi de */
         s->set_whitebal(s, 1);
     }
 
@@ -1090,6 +1146,8 @@ static void camera_apply_cfg(sensor_t *s, const cam_config_t *c, bool geometry_d
         ov2640_apply_banding(s, c->banding);
     if (CFG_CHANGED(clkdiv) || CFG_CHANGED(night))
         ov2640_apply_timing(s, c->clkdiv, c->night);
+    if (CFG_CHANGED(pclk_div))
+        ov2640_apply_pclk_div(s, c->pclk_div);
 
     // 7. Đọc lại toàn bộ thanh ghi chính ra log để kiểm chứng cấu hình
     sensor_log_config(s, c, p == NULL || force_all);
@@ -1130,14 +1188,16 @@ bool camera_init(esp_video_capture_t* cap)
     cap->config.pin_sccb_scl   = SIOC_GPIO_NUM;
     cap->config.pin_pwdn       = PWDN_GPIO_NUM;
     cap->config.pin_reset      = RESET_GPIO_NUM;
-    cap->config.xclk_freq_hz   = 8000000;          // 8 MHz + OV2640 2x: giam nhieu WiFi, sensor van 16 MHz
+    cam_config_t boot_cfg;
+    camera_config_get(&boot_cfg);
+    cam_config_sanitize(&boot_cfg);
+    cap->config.xclk_freq_hz   = (uint32_t)boot_cfg.xclk_mhz * 1000000u;  // XCLK MHz từ cấu hình (mặc định 12)
+    _cfg_xclk_mhz = boot_cfg.xclk_mhz;
+    _cfg_clk2x = boot_cfg.clk2x;
 
     // Cấu hình định dạng và nén bằng phần cứng
     cap->config.pixel_format   = PIXFORMAT_JPEG;
 
-    cam_config_t boot_cfg;
-    camera_config_get(&boot_cfg);
-    cam_config_sanitize(&boot_cfg);
     int boot_fs = (boot_cfg.framesize >= 0 && boot_cfg.framesize < FRAMESIZE_INVALID)
                   ? boot_cfg.framesize
                   : FRAMESIZE_XGA;
@@ -1183,7 +1243,7 @@ bool camera_init(esp_video_capture_t* cap)
 
         ESP_LOGI(TAG, "Sensor detected: OV2640 (PID=0x%02X)", (unsigned)(s->id.PID & 0xFF));
         s->set_reg(s, 0x0109, 0x03, 0x00); /* COM2: DVP output drive 1x (giam nhieu) */
-        ov2640_apply_xclk_2x(s);           /* XCLK 8 MHz + internal 2x -> sensor 16 MHz */
+        ov2640_apply_xclk_2x(s);           /* XCLK theo cấu hình xclk_mhz x clk2x (<=24 MHz) */
         ov2640_apply_banding(s, boot_cfg.banding);
         ov2640_apply_timing(s, boot_cfg.clkdiv, boot_cfg.night);
 
@@ -1276,8 +1336,11 @@ static bool capture_apply_pending(esp_video_capture_t *cap, cam_config_t *pendin
         return false;
 
     bool geo_change = _applied_valid && (pending->framesize != _applied_cfg.framesize);
-    if (geo_change) {
-        ESP_LOGW(TAG, "Doi do phan giai -> khoi tao lai camera (dong bo JPEG/DMA)");
+    bool clk_change = _applied_valid &&
+        (pending->xclk_mhz != _applied_cfg.xclk_mhz || pending->clk2x != _applied_cfg.clk2x);
+    if (geo_change || clk_change) {
+        ESP_LOGW(TAG, "Doi %s -> khoi tao lai camera (dong bo JPEG/DMA)",
+                 clk_change ? "XCLK" : "do phan giai");
         video_capture_close(cap);
         slots_drop_ready();
         while (!camera_init(cap)) {

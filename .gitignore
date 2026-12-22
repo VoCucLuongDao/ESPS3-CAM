@@ -6,3 +6,7 @@ record_settings.json.tmp
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+# Build/upload logs and temporary test artifacts (not needed for the build)
+.pio_*.log
+.tmp_*
+*.log

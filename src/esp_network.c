@@ -116,6 +116,7 @@ static volatile TickType_t _wifi_last_event_tick = 0;
 static ip4_addr_t _last_server_ip;
 static bool       _have_last_server_ip   = false;
 static bool       _force_discovery       = false;
+static void invalidate_stale_server_ip(void);
 static uint32_t   _discover_fail_count   = 0;
 
 /* Mã lý do ngắt kết nối của ESP-IDF, in ra log cho dễ chẩn đoán */
@@ -647,6 +648,9 @@ static const cam_cfg_field_t s_cfg_fields[] = {
     {"clkdiv",      0,    7, offsetof(cam_config_t, clkdiv)},
     {"night",       0,    3, offsetof(cam_config_t, night)},
     {"banding",     0,    1, offsetof(cam_config_t, banding)},
+    {"pclk_div",    0,   63, offsetof(cam_config_t, pclk_div)},
+    {"xclk_mhz",    8,   20, offsetof(cam_config_t, xclk_mhz)},
+    {"clk2x",       0,    1, offsetof(cam_config_t, clk2x)},
     {"fps",         1,   30, offsetof(cam_config_t, fps)},
     /* Crop tuyệt đối trên khung RAW (áp trên cửa sổ DSP OV2640 ở ESP32):
      * Firmware kẹp theo kích thước resolution, đặt cửa sổ DSP + output JPEG
@@ -880,7 +884,7 @@ static void ctrl_send_stats(int sock)
     snprintf(buf, sizeof(buf),
              "STAT fps=%u.%u frames=%u bad=%u len=%u exp=%d maxexp=%d gain=%d ae=%d send=%ums "
              "fs=%d q=%d gc=%d res=%dx%d cam=%d rssi=%d txp=%d heap=%u min=%u iheap=%u psram=%u stream=%d "
-             "crop=%d,%d,%d,%d aec=%d agc=%d bpc=%d wpc=%d lenc=%d raw_gma=%d awb=%d sh=%d hm=%d vf=%d\n",
+             "crop=%d,%d,%d,%d aec=%d agc=%d bpc=%d wpc=%d lenc=%d raw_gma=%d awb=%d sh=%d hm=%d vf=%d pclk=%d xclk=%d clk2x=%d\n",
              (unsigned)(st.fps_x10 / 10), (unsigned)(st.fps_x10 % 10),
              (unsigned)st.frames, (unsigned)st.invalid, (unsigned)st.last_len,
              st.exposure, st.aec_max, st.gain, st.ae_manual,
@@ -891,7 +895,8 @@ static void ctrl_send_stats(int sock)
              (unsigned)st.psram_free, camera_stream_active() ? 1 : 0,
              cfg.crop_left, cfg.crop_right, cfg.crop_top, cfg.crop_bottom,
              st.aec, st.agc, st.bpc, st.wpc, st.lenc, st.raw_gma,
-             st.awb_simple, st.sharp, st.hmirror, st.vflip);
+             st.awb_simple, st.sharp, st.hmirror, st.vflip, st.pclk_div,
+             st.xclk_mhz, st.clk2x);
     ctrl_send_best_effort(sock, buf);
 }
 
@@ -1235,6 +1240,9 @@ void wifi_net_select_task(void *arg)
         } else {
             down_since = 0;
             on_primary = wifi_current_is_primary();
+            /* Dang co IP: neu vua doi mang/subnet thi IP PC cu khong con
+             * dung -> ep discovery ngay (xem invalidate_stale_server_ip). */
+            invalidate_stale_server_ip();
 
             if (on_primary && !was_primary) {
                 /* Vao LT29 moi lan: cooldown 30s (tam thoi khong scan) + reset scan timer */
@@ -1252,13 +1260,13 @@ void wifi_net_select_task(void *arg)
             if (!client_recently_active() && (int32_t)(now - lt29_cooldown_until) >= 0)
                 do_scan = true;
         } else {
-            /* P 804: scan 1 lan / 30s, nhung CHI khi khong co client dang stream
-             * (hoac link dang down): esp_wifi_scan_start() blocking lam driver
-             * chuyen kenh ~1-3 s -> TCP stall/send() cham hang giay va mat frame
-             * giua chung; neu quet thay LT29 con esp_restart() giua luc stream
-             * (mat du lieu MP4). Link down thi van scan de tim duong ve LT29. */
-            if ((!client_recently_active() || !_wifi_link_up) &&
-                (int32_t)(now - last_scan_ms) >= pdMS_TO_TICKS(WIFI_SCAN_INTERVAL_MS))
+            /* P 804: scan 1 lan / 30s KE CA KHI dang stream. Scan blocking
+             * ~1-3 s (roi vai frame dinh ky) nhung can thiet de phat hien
+             * LT29 vua bat -> uu tien mang manh de FPS cao. Truoc day gate
+             * client_recently_active() khien ESP32 ket sat P 804 yeu mai mai
+             * khi PC dang xem. Neu LT29 thay roi tat thi
+             * WIFI_PRIMARY_TIMEOUT_MS tu fallback ve P 804. */
+            if ((int32_t)(now - last_scan_ms) >= pdMS_TO_TICKS(WIFI_SCAN_INTERVAL_MS))
                 do_scan = true;
         }
 
@@ -1268,12 +1276,42 @@ void wifi_net_select_task(void *arg)
                 if (on_primary) {
                     ESP_LOGW(TAG, "LT29 da dung; khong restart (tranh loop)");
                 } else {
-                    ESP_LOGW(TAG, "Quet thay LT29 (dang P 804) -> restart ve LT29");
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    esp_restart();
+                    /* Chuyen mang truc tiep, KHONG esp_restart(): reboot mat
+                     * ~5 s boot + ~4.5 s camera init lai. wifi_switch_ap dung
+                     * lai duong fallback da chung minh on dinh; neu LT29 vua
+                     * quet thay da tat thi WIFI_PRIMARY_TIMEOUT_MS se tu quay
+                     * ve P 804 ma khong can reboot. */
+                    ESP_LOGW(TAG, "Quet thay LT29 (dang P 804) -> chuyen mang ve LT29");
+                    wifi_switch_ap(WIFI_SSID_PRIMARY, WIFI_PASS_PRIMARY,
+                                   WIFI_AUTH_PRIMARY);
+                    down_since = 0;
+                    last_scan_ms = now;   // khong scan lai trong 30 s
                 }
             }
         }
+    }
+}
+
+/* IP PC da luu trong NVS/_last_server_ip thuoc ve subnet cua mang Cu. Khi
+ * ESP32 doi sang AP khac (vd LT291 192.168.137.x -> P 804 192.168.1.x) thi
+ * IP do khong con toi duoc: connect() chi fail sau hang chuc giay SYN retry.
+ * Phat hien ngay khi co IP: STA va server IP khac subnet (theo netmask) ->
+ * huy IP cu va bat _force_discovery de vong video di thang ra UDP discovery. */
+static void invalidate_stale_server_ip(void)
+{
+    if (!_have_last_server_ip || _last_server_ip.addr == 0)
+        return;
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(sta_netif_global, &ip) != ESP_OK || ip.ip.addr == 0)
+        return;
+    uint32_t mask = ip.netmask.addr ? ip.netmask.addr : 0xFFFFFF00u;
+    if (((ip.ip.addr ^ _last_server_ip.addr) & mask) != 0) {
+        ESP_LOGW(TAG, "STA %s khac mang voi server IP da luu " IPSTR
+                 " -> huy IP cu, discovery lai",
+                 ip4addr_ntoa((const ip4_addr_t *)&ip.ip), IP2STR(&_last_server_ip));
+        _last_server_ip.addr = 0;
+        _have_last_server_ip = false;
+        _force_discovery = true;
     }
 }
 
@@ -1375,7 +1413,7 @@ void video_stream_task(void *pvParameters)
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
             }
-            if (connect_fails >= MAX_CONNECT_FAILS) {
+            if (connect_fails >= MAX_CONNECT_FAILS || _force_discovery) {
                 ESP_LOGW(TAG, "Connect that bai %d lan lien tiep -> discovery lai IP moi",
                          connect_fails);
                 _force_discovery = true;
@@ -1392,7 +1430,32 @@ void video_stream_task(void *pvParameters)
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
             setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
-            if (connect(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr)) != 0) {
+            /* connect() blocking cua lwIP cho het chuoi SYN retry (~15-30 s)
+             * khi IP chet (PC doi mang/IP/subnet) -> connect_fails tang qua
+             * cham, khong bao gio toi nguong discovery lai. Non-blocking +
+             * select 4 s (cung pattern control channel): fail nhanh, sau
+             * MAX_CONNECT_FAILS vong ngoai quay ra UDP discovery. */
+            int cflags = fcntl(sock, F_GETFL, 0);
+            fcntl(sock, F_SETFL, cflags | O_NONBLOCK);
+            int crc = connect(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+            if (crc < 0 && errno == EINPROGRESS) {
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(sock, &wfds);
+                struct timeval ctv = { .tv_sec = 4, .tv_usec = 0 };
+                if (select(sock + 1, NULL, &wfds, NULL, &ctv) > 0) {
+                    int so_err = 0;
+                    socklen_t sl = sizeof(so_err);
+                    getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &sl);
+                    crc = (so_err == 0) ? 0 : -1;
+                    if (crc != 0) errno = so_err ? so_err : ECONNREFUSED;
+                } else {
+                    crc = -1;
+                    errno = ETIMEDOUT;
+                }
+            }
+            fcntl(sock, F_SETFL, cflags);   // trả socket về blocking cho auth/stream
+            if (crc != 0) {
                 ESP_LOGE(TAG, "Connection failed to " IPSTR ":%d errno=%d. Retrying in 1s...",
                          IP2STR((ip4_addr_t *)&dest_addr.sin_addr), SERVER_PORT_ACCESS, errno);
                 safe_close(sock);

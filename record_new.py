@@ -84,18 +84,25 @@ FILTER_PRESETS = {
     # Mặc định chất lượng cao cho HD (1280x720): khử nhiễu màu nhẹ + tăng nét
     # trên kênh L. Giảm mạnh pc_denoise so với trước (40 -> 10) vì bilateral
     # mạnh làm mờ chi tiết; ưu tiên ảnh nét, chỉ làm sạch hạt màu.
-    "hd":        _preset(pc_denoise=10, pc_clarity=15, pc_sharpen=40,
+    # Thay đổi so với trước: sharpen có threshold chống nhiễu + limit chống
+    # halo + hệ số 1.25, nên tăng nhẹ pc_sharpen để ảnh nét thực sự rõ hơn mà
+    # vẫn sạch hạt.
+    "hd":        _preset(pc_denoise=10, pc_clarity=20, pc_sharpen=55,
                          pc_clahe=0),
-    "clarity":   _preset(pc_clarity=30, pc_sharpen=40, pc_denoise=20,
-                         pc_clahe=1),
-    "sharpen":   _preset(pc_clarity=30, pc_sharpen=80, pc_denoise=15,
-                         pc_clahe=1),
+    # Đo thực tế trên ảnh HD: CLAHE một mình kéo PSNR xuống ~18 dB (khuếch
+    # đại nhiễu ô vuông/block thành đốm hạt khắp tường-trần) và làm ảnh gắt
+    # hơn hẳn sharpen. Vậy các preset nét TẮT CLAHE; người dùng có thể bật
+    # checkbox "Local contrast boost" thủ công nếu muốn.
+    "clarity":   _preset(pc_clarity=30, pc_sharpen=50, pc_denoise=20,
+                         pc_clahe=0),
+    "sharpen":   _preset(pc_clarity=30, pc_sharpen=85, pc_denoise=20,
+                         pc_clahe=0),
     # Tùy chọn cho cảnh rất tối (không phải mặc định): nâng sáng bằng
     # gamma/độ sáng + khử nhiễu trước khi tăng nét. Tắt CLAHE vì clipLimit 2.5
     # khuếch đại mất màu/nhiễu ô vuông thành quầng loang và hạt thô.
     "low-light": _preset(pc_bright=8, pc_gamma=88, pc_denoise=60,
                          pc_clarity=15, pc_sharpen=25, pc_clahe=0),
-    "denoise":   _preset(pc_denoise=80, pc_clarity=15, pc_sharpen=20),
+    "denoise":   _preset(pc_denoise=80, pc_clarity=20, pc_sharpen=30),
 }
 # "custom" = người dùng đang chỉnh tay, không khớp preset nào.
 FILTER_MODES = list(FILTER_PRESETS) + ["custom"]
@@ -143,7 +150,7 @@ CFG_PARAMS = [
     ("quality", "JPEG quality (0 = best)", 0, 63, 10, "quality"),
     ("aec_value", "Manual exposure", 0, 1200, 400, "aec_value"),
     ("agc_gain", "Manual gain", 0, 30, 0, "agc_gain"),
-    ("fps", "FPS target (capture pacing)", 1, 20, 20, "fps"),
+    ("fps", "FPS target (capture pacing)", 1, 30, 20, "fps"),
     ("framesize", "Resolution", 0, 13, 13, "framesize"),
     ("wb_mode", "White balance", 0, 4, 0, "wb_mode"),
     ("awb", "AWB mode (0 advanced, 1 simple)", 0, 1, 1, "awb"),
@@ -157,6 +164,9 @@ CFG_PARAMS = [
     ("lenc", "LENC", 0, 1, 1, "lenc"),
     ("raw_gma", "Gamma RAW", 0, 1, 1, "raw_gma"),
     ("aec2", "Alternate AEC mode (aec2)", 0, 1, 0, "aec2"),
+    ("pclk_div", "DVP PCLK divider (0 = boost)", 0, 63, 0, "pclk_div"),
+    ("xclk_mhz", "XCLK MHz (8 = quality; 12+ = faster, noise in dark)", 8, 20, 8, "xclk_mhz"),
+    ("clk2x", "Internal 2x clock (CLKRC bit7)", 0, 1, 1, "clk2x"),
     ("clkdiv", "Sensor clock divider (clkdiv)", 0, 7, 0, "clkdiv"),
     ("night", "Night mode / dummy frames", 0, 3, 0, "night"),
     ("banding", "Banding filter (50/60 Hz)", 0, 1, 0, "banding"),
@@ -172,7 +182,7 @@ SLIDERS = [
     if name in {
         "brightness", "contrast", "saturation", "sharpness", "denoise",
         "ae_level", "gainceiling", "quality", "aec_value", "agc_gain", "fps",
-        "clkdiv", "night",
+        "clkdiv", "night", "pclk_div", "xclk_mhz",
     }
 ]
 
@@ -315,10 +325,9 @@ def window_tag(start, end, now_minutes):
     return f"0-{end_h}" if end_h > 0 else f"00-{end_m:02d}"
 
 
-# Gửi cấu hình: gom thay đổi trong SEND_DEBOUNCE_MS, và 2 lần gửi liên tiếp
-# phải cách nhau ít nhất SEND_MIN_INTERVAL giây để không dội lệnh CFG xuống ESP32
-# khi người dùng kéo thanh trượt liên tục.
-SEND_DEBOUNCE_MS = 150
+# Gửi cấu hình: KHÔNG tự động khi kéo slider — chỉ khi người dùng nhấn nút
+# Send, hoặc khi kênh control vừa kết nối/lại kết nối (need_sync). 2 lần gửi
+# liên tiếp phải cách nhau ít nhất SEND_MIN_INTERVAL giây.
 SEND_MIN_INTERVAL = 1.0
 
 # Lưu cấu hình UI (tham số cảm biến + xử lý ảnh PC) ra JSON để lần mở sau giữ
@@ -334,26 +343,34 @@ SETTINGS_SAVE_DEBOUNCE_MS = 400
 # --------------------------------------------------------------------------
 # Xử lý ảnh phía client
 # --------------------------------------------------------------------------
-def _unsharp_gray(gray, sigma, amount, threshold=0.0):
+def _unsharp_gray(gray, sigma, amount, threshold=0.0, limit=0.0):
     """Unsharp mask trên ảnh xám (kênh L): làm nét mà không lệch màu.
 
     threshold > 0: soft-threshold phần chi tiết nhỏ hơn threshold (nhiễu hạt,
     block JPEG) để không khuếch đại nhiễu thành hạt/quầng khi sharpen.
+    limit > 0: halo suppression — giới hạn độ lớn của phần detail bổ sung
+    (đơn vị cấp xám) để vùng tương phản mạnh không bị quầng trắng/đen.
     """
     blur = cv2.GaussianBlur(gray, (0, 0), sigma)
-    if threshold <= 0:
+    if threshold <= 0 and limit <= 0:
         return cv2.addWeighted(gray, 1.0 + amount, blur, -amount, 0)
     # int16 cho bước trừ/soft-threshold (nhanh gấp ~2 lần float32), sau đó
     # mới chuyển float32 cho bước cộng có trọng số.
     detail = np.subtract(gray, blur, dtype=np.int16)
     mag = np.abs(detail)
-    mag -= np.int16(round(float(threshold)))
-    np.maximum(mag, 0, out=mag)
+    if threshold > 0:
+        mag -= np.int16(round(float(threshold)))
+        np.maximum(mag, 0, out=mag)
     detail = np.where(detail < 0, -mag, mag).astype(np.float32)
     detail *= np.float32(amount)
+    if limit > 0:
+        np.clip(detail, -float(limit), float(limit), out=detail)
     detail += gray
     np.clip(detail, 0.0, 255.0, out=detail)
     return detail.astype(np.uint8)
+
+
+
 
 
 def _jpeg_dimensions(data):
@@ -393,14 +410,20 @@ def _jpeg_dimensions(data):
 
 
 def _luma_adjust(frame, clahe=False, gamma_pct=100, clarity=0.0, sharpen=0.0,
-                 sharpen_threshold=2.0):
+                 sharpen_threshold=2.0, sharpen_limit=0.0, sharpen_radius=1.0,
+                 sharpen_iters=1):
     """Các phép chỉnh độ sáng/độ rõ chỉ tác động kênh L (LAB).
 
     - gamma < 100%: sáng hơn (không kéo lệch màu như LUT trên cả BGR),
     - CLAHE: cân bằng sáng cục bộ, cứu vùng tối,
     - clarity: unsharp bán kính lớn -> tăng tương phản cục bộ, ảnh "trong" hơn,
     - sharpen: unsharp bán kính nhỏ -> làm nét chi tiết; soft-threshold
-      (sharpen_threshold) để không khuếch đại nhiễu hạt/block JPEG.
+      (sharpen_threshold) để không khuếch đại nhiễu hạt/block JPEG, and
+      limit (sharpen_limit) để chống halo ở cạnh tương phản mạnh.
+    - Nếu sharpen_iters > 1: lặp làm nét (finer detail, ít halo hơn so với
+      tăng amount một lần).
+    - Thứ tự: clarity (bán kính lớn) trước rồi mới sharpen để nét không bị
+      lấm tấm.
     """
     if not clahe and gamma_pct == 100 and clarity <= 0 and sharpen <= 0:
         return frame
@@ -414,8 +437,10 @@ def _luma_adjust(frame, clahe=False, gamma_pct=100, clarity=0.0, sharpen=0.0,
     if clarity > 0:
         luma = _unsharp_gray(luma, 3.0, clarity)
     if sharpen > 0:
-        luma = _unsharp_gray(luma, 1.0, sharpen,
-                             threshold=max(0.0, float(sharpen_threshold)))
+        for _ in range(max(1, int(sharpen_iters))):
+            luma = _unsharp_gray(luma, max(0.3, float(sharpen_radius)), sharpen,
+                                 threshold=max(0.0, float(sharpen_threshold)),
+                                 limit=max(0.0, float(sharpen_limit)))
     lab[:, :, 0] = luma
     return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
@@ -511,15 +536,25 @@ def apply_pc_image(frame, p):
             img = cv2.LUT(img, _pc_bright_contrast_lut(bright, contrast))
 
         # 4. Gamma + CLAHE + clarity + sharpen trên kênh L (không lệch màu).
-        #    Ngưỡng sharpen tăng nhẹ theo denoise để không khuếch đại hạt còn sót.
+        #    Ngưỡng sharpen tăng để không khuếch đại hạt/block JPEG còn sót;
+        #    limit (halo suppression) tăng theo cường độ làm nét. Hệ số sharpen
+        #    nhẹ nhàng hơn trước (amount = pct/100 * 1.25, cũ là 1.0) để nét
+        #    rõ hơn nhưng không gắt/quầng.
+        #    Nếu pc_sharpen > 100 (rất nét): lặp 2 lần với ngưỡng cao hơn để
+        #    tăng chi tiết mịn mà không phóng đại hạt nhiễu thành quầng.
         sharpen_threshold = 2.0 + denoise / 50.0
+        sharpen_limit = 16.0 + 24.0 * (sharpen / 100.0)
+        iters = 2 if sharpen > 100 else 1
         img = _luma_adjust(
             img,
             clahe=bool(int(p.get("pc_clahe", 0))),
             gamma_pct=gamma_pct,
             clarity=clarity / 100.0 * 1.2,
-            sharpen=sharpen / 100.0,
-            sharpen_threshold=sharpen_threshold)
+            sharpen=sharpen / 100.0 * 1.25 / (1.6 if iters > 1 else 1.0),
+            sharpen_threshold=sharpen_threshold + (0.8 if iters > 1 else 0.0),
+            sharpen_limit=sharpen_limit,
+            sharpen_radius=0.9 if iters > 1 else 1.0,
+            sharpen_iters=iters)
 
         return img
     except cv2.error:
@@ -1379,6 +1414,7 @@ class ControlPanel:
         self._send_job = None
         self._save_job = None
         self._last_send = 0.0     # time.monotonic() của lần gửi CFG gần nhất
+        self._params_dirty = False  # UI đã đổi nhưng chưa nhấn Send
         self._building = True     # đang dựng UI: chưa gửi gì
         self._closing = False
         self._video_window_open = False
@@ -1455,11 +1491,13 @@ class ControlPanel:
         buttons = ttk.Frame(right)
         buttons.pack(fill="x", pady=(8, 2))
 
-        # Mọi thay đổi được gửi tự động (~150 ms) nên nút này chỉ là "gửi lại
-        # toàn bộ" khi cần (ví dụ sau khi ESP32 vừa khởi động lại).
+        # Cấu hình chỉ xuống ESP32 khi nhấn Send hoặc khi kênh control vừa
+        # kết nối/lại kết nối — kéo slider không tự phát CFG (tiết kiệm
+        # băng thông, tránh re-init camera liên tục).
         ttk.Button(buttons, text="Show video",
                    command=self._open_video_window).pack(side="left")
-        ttk.Button(buttons, text="Send", command=self.apply).pack(side="left")
+        self.send_button = ttk.Button(buttons, text="Send", command=self.apply)
+        self.send_button.pack(side="left")
         ttk.Button(buttons, text="Defaults", command=self.reset_defaults).pack(side="left", padx=4)
         ttk.Button(buttons, text="Read status", command=self.read_stats).pack(side="left", padx=4)
         self.record_btn = ttk.Button(buttons, text="● Record MP4",
@@ -1626,7 +1664,7 @@ class ControlPanel:
             def on_move(val, v=var, lbl=value_lbl):
                 v.set(int(round(float(val))))
                 lbl.config(text=str(v.get()))
-                self._schedule_send()
+                self._mark_dirty()
 
             scale = ttk.Scale(row, from_=lo, to=hi, orient="horizontal",
                               command=on_move)
@@ -1634,8 +1672,8 @@ class ControlPanel:
             scale.pack(side="left", fill="x", expand=True, padx=6)
             # Lưới an toàn: thả chuột / nhả phím cũng gửi ngay, kể cả khi nền
             # tảng không phát `command` cho lần thay đổi cuối.
-            scale.bind("<ButtonRelease-1>", lambda _e: self._schedule_send())
-            scale.bind("<KeyRelease>", lambda _e: self._schedule_send())
+            scale.bind("<ButtonRelease-1>", lambda _e: self._mark_dirty())
+            scale.bind("<KeyRelease>", lambda _e: self._mark_dirty())
             self.scales[name] = scale
 
         # Standard resolution.
@@ -1696,7 +1734,7 @@ class ControlPanel:
             var = tk.IntVar(value=DEFAULTS[name])
             self.checks[name] = var
             ttk.Checkbutton(parent, text=label, variable=var,
-                            command=self._schedule_send).pack(anchor="w", pady=1)
+                            command=self._mark_dirty).pack(anchor="w", pady=1)
 
         # Cột trái: flip / mirror và auto exposure / gain.
         add_check(col_a, "hmirror", "Horizontal mirror")
@@ -1704,6 +1742,7 @@ class ControlPanel:
         add_check(col_a, "aec", "Auto Exposure (AEC)")
         add_check(col_a, "agc", "Auto Gain (AGC)")
         add_check(col_a, "aec2", "Alternate AEC mode (aec2)")
+        add_check(col_a, "clk2x", "Internal 2x clock (CLKRC bit7)")
 
         # Cột phải: hiệu chỉnh điểm ảnh.
         add_check(col_b, "bpc", "BPC — black pixel correction")
@@ -1725,7 +1764,7 @@ class ControlPanel:
                                               values=[f"{n}" for n, _ in WB_MODES])
         self.combos["wb_mode"].current(0)
         self.combos["wb_mode"].pack(side="left")
-        self.combos["wb_mode"].bind("<<ComboboxSelected>>", lambda _e: self._schedule_send())
+        self.combos["wb_mode"].bind("<<ComboboxSelected>>", lambda _e: self._mark_dirty())
 
         row = ttk.Frame(combos)
         row.pack(side="left", fill="x", expand=True)
@@ -1734,7 +1773,7 @@ class ControlPanel:
                                              values=[f"{n}" for n, _ in EFFECTS])
         self.combos["effect"].current(0)
         self.combos["effect"].pack(side="left")
-        self.combos["effect"].bind("<<ComboboxSelected>>", lambda _e: self._schedule_send())
+        self.combos["effect"].bind("<<ComboboxSelected>>", lambda _e: self._mark_dirty())
 
         row = ttk.Frame(tab)
         row.pack(fill="x", pady=(2, 0))
@@ -1744,12 +1783,12 @@ class ControlPanel:
             values=["Advanced (0)", "Simple (1) — neutral"])
         self.combos["awb"].current(DEFAULTS["awb"])
         self.combos["awb"].pack(side="left")
-        self.combos["awb"].bind("<<ComboboxSelected>>", lambda _e: self._schedule_send())
+        self.combos["awb"].bind("<<ComboboxSelected>>", lambda _e: self._mark_dirty())
 
         # Gửi tự động: bất kỳ thay đổi nào của checkbox (kể cả do code đặt giá
         # trị, không chỉ khi bấm chuột) đều lên lịch gửi cấu hình.
         for var in self.checks.values():
-            var.trace_add("write", lambda *_a: self._schedule_send())
+            var.trace_add("write", lambda *_a: self._mark_dirty())
 
     # ---------- crop RAW trên cảm biến ----------
     def _resolution_dims(self):
@@ -1881,7 +1920,7 @@ class ControlPanel:
         if self._crop_enabled():
             self._sync_crop_ui()       # mở lại: kẹp theo resolution hiện tại
         self._sync_crop_state()
-        self._schedule_send()
+        self._mark_dirty()
 
     def _on_crop_edited(self, name):
         """Kẹp giá trị vừa nhập theo max của resolution và theo cặp đối
@@ -1891,7 +1930,7 @@ class ControlPanel:
         elif name in ("crop_top", "crop_bottom"):
             self._enforce_crop_pair("crop_bottom", "crop_top", name)
         self._update_crop_hint()
-        self._schedule_send()
+        self._mark_dirty()
 
     def _sync_crop_ui(self):
         """Kẹp toàn bộ ô crop theo resolution hiện tại, đảm bảo Left<Right
@@ -1909,7 +1948,7 @@ class ControlPanel:
         # Resolution đổi -> tọa độ crop tuyệt đối tính lại từ full khung mới.
         self._init_crop_defaults()
         self._sync_crop_ui()
-        self._schedule_send()
+        self._mark_dirty()
 
     # ---------- thu thập / gửi tham số ----------
     def _collect(self):
@@ -2423,13 +2462,19 @@ class ControlPanel:
         self._new_frame = True        # vẽ lại khung hình ngay
         self._schedule_save()
 
-    def _schedule_send(self):
+    def _mark_dirty(self):
+        """Đánh dấu cấu hình đã đổi nhưng CHƯA gửi xuống ESP32: chỉ lưu
+        settings và đổi nhãn nút Send thành "Send *". Việc phát CFG do nút
+        Send (apply) hoặc đồng bộ khi kết nối lại (need_sync) đảm nhiệm."""
         if self._building or self._closing:
             return
         self._schedule_save()
-        if self._send_job is not None:
-            self.root.after_cancel(self._send_job)
-        self._send_job = self.root.after(SEND_DEBOUNCE_MS, self.apply)
+        if not self._params_dirty:
+            self._params_dirty = True
+            try:
+                self.send_button.config(text="Send *")
+            except (AttributeError, tk.TclError):
+                pass
 
     def apply(self):
         """Gửi cấu hình xuống ESP32.
@@ -2478,6 +2523,11 @@ class ControlPanel:
             self._set_status("Control channel is not connected — parameters were not sent")
             return
         self._last_send = now
+        self._params_dirty = False
+        try:
+            self.send_button.config(text="Send")
+        except (AttributeError, tk.TclError):
+            pass
         self._set_status("Configuration sent: " +
                          " ".join(f"{k}={v}" for k, v in list(params.items())[:4]) + " ...")
 
@@ -2513,8 +2563,8 @@ class ControlPanel:
         self._apply_filter_preset(DEFAULT_FILTER_MODE)
         self.filter_mode = DEFAULT_FILTER_MODE
         self.filter_combo.set(DEFAULT_FILTER_MODE)
-        self._schedule_save()
-        self.apply()
+        # Không tự gửi: reset chỉ đánh dấu dirty, người dùng nhấn Send khi sẵn sàng.
+        self._mark_dirty()
 
     def restart_esp(self):
         if not self.link.send_raw("RESTART"):
@@ -2902,9 +2952,16 @@ class ControlPanel:
         elif exp >= 600:
             notes.append("low light: long exposure (~0.14–0.23 s/frame); "
                          "low FPS is expected")
-        if gain >= 480:
-            notes.append("very high gain (noisy image) — add light or lower "
-                         "'Gain ceiling' for a cleaner image")
+        # Gain thô đọc từ GAIN register OV2640 (0..255); đo live: cảnh tối +
+        # 16MHz gain 4-5 sạch, 24MHz khi exp chạm trần bị gain 13-18 (grain).
+        if gain >= 24:
+            notes.append("high sensor gain (grain) — add light, lower XCLK "
+                         "MHz, or set night=1 (extra exposure lines)")
+        elif gain >= 10:
+            notes.append("elevated sensor gain — image may show grain")
+            if kv.get("xclk", "8") not in ("8", ""):
+                notes.append("XCLK > 16 MHz with low light -> tint (grain); "
+                             "use xclk 8 MHz + 2x (16 MHz) or night=1")
         if rssi != 0 and rssi <= -75:
             notes.append("weak Wi-Fi signal; move closer to the router")
         if send >= 200:
@@ -2942,7 +2999,9 @@ class ControlPanel:
             rb = (f"  sensor[aec={kv.get('aec')} agc={kv.get('agc')} "
                   f"bpc={kv.get('bpc')} wpc={kv.get('wpc')} lenc={kv.get('lenc')} "
                   f"raw={kv.get('raw_gma')} awb={kv.get('awb')} sh={kv.get('sh')} "
-                  f"hm={kv.get('hm')} vf={kv.get('vf')} crop={kv.get('crop', '?')}]")
+                  f"hm={kv.get('hm')} vf={kv.get('vf')} pclk={kv.get('pclk', '?')} "
+                  f"xclk={kv.get('xclk', '?')}x{kv.get('clk2x', '?')} "
+                  f"crop={kv.get('crop', '?')}]")
         return (f"fps={fps:.1f}  exp={int(exp)}/{int(maxexp) if maxexp else '?'} lines  "
                 f"gain={kv.get('gain', '?')}  "
                 f"len={int(length)} B  send={int(send)} ms  "

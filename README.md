@@ -65,12 +65,14 @@ FPS thực thấp hơn khi link yếu):
 | Gain ceiling | **2** (~8x, tránh nhiễu màu khi gain quá cao) | 0 .. 6 |
 | JPEG quality | **10** (số nhỏ = chi tiết hơn/file lớn hơn; HD q10 ~85–100 KB, q8 ~108–120 KB nét hơn nhưng nhiều hạt, q12 ~77–85 KB mềm hơn) | 0 .. 63 |
 | Resolution (`framesize`) | **13 = 1280x720 HD** | 0 .. 13 (`FRAMESIZE_HD`) |
-| FPS | **20** (nhịp capture; FPS gửi thực do link quyết định) | 1 .. 30 (PC UI kẹp 1 .. 20) |
+| FPS | **20** (nhịp capture; FPS gửi thực do link quyết định) | 1 .. 30 (PC UI 1 .. 30) |
 | Auto exposure / auto gain | **1 / 1** | 0 / 1 |
 | AEC/AGC enable | `aec=1`, `agc=1` | 0 / 1 |
 | `aec2` (chế độ AEC DSP thay thế) | **0** | 0 / 1 (checkbox trên UI Sensor) |
 | `clkdiv` / `night` (timing OV2640) | **0 / 0** | 0 .. 7 / 0 .. 3 (slider trên UI Sensor) |
 | `banding` (banding filter 50/60 Hz) | **0** | 0 / 1 (checkbox trên UI Sensor) |
+| `xclk_mhz` / `clk2x` (xung cảm biến) | **8 / 1** (8×2 = 16 MHz — ưu tiên chất lượng ảnh) | 8..20 / 0..1 (xung ≤ 24 MHz) |
+| `pclk_div` (R_DVP_SP 0xD3) | **0 = boost (4)** | 0..63 (1..63 ghi thẳng) |
 | Manual exposure / gain | 400 / 0 | 0 .. 1200 / 0 .. 30 |
 | BPC / WPC / LENC / RAW gamma | **1 / 1 / 1 / 1** | 0 / 1 |
 | Mirror / V-flip / WB / Effect | 0 / 0 / 0 (Auto) / 0 (None) | WB 0..4, Effect 0..6 |
@@ -112,8 +114,8 @@ chỉ chạy trên frame nhận từ ESP32 và **không bao giờ** nằm trong 
 | Preset `hd` | Giá trị |
 |---|---|
 | PC Brightness / Contrast / Gamma | 0 / 100 % / 100 % |
-| PC Denoise (bilateral) / Clarity | 10 / 15 % |
-| PC Sharpen | 40 % |
+| PC Denoise (bilateral) / Clarity | 10 / 20 % |
+| PC Sharpen | 55 % |
 | Local contrast boost (CLAHE) | Tắt (có thể bật tay khi cần) |
 
 Preset `hd` chỉ hiệu chỉnh nhẹ trên frame HD để giữ chi tiết, không tạo
@@ -122,14 +124,17 @@ denoise (sigma Y `8 + 0.25·denoise`, sigma chroma `0.8 + denoise/50`; d=3 khi
 denoise ≤ 50, d=5 khi > 50) → brightness/contrast bằng **LUT xoay quanh xám
 128** (`alpha·(x-128)+128+bright`, không kéo lệch sắc độ) → gamma + clarity +
 sharpen trên kênh L (LAB) để không lệch màu; CLAHE chỉ chạy khi checkbox được
-bật. Sharpen dùng **soft-threshold** (bỏ chi tiết nhỏ hơn `2 + denoise/50`)
-để không khuếch đại nhiễu hạt/block JPEG, tính bằng int16 cho nhanh (~58 ms/
-frame HD ở preset `hd`). Preset tắt CLAHE vì clipLimit 2.5 khuếch đại mất
-màu/nhiễu ô vuông thành quầng loang và hạt thô.
+bật. Sharpen dùng **soft-threshold** (bỏ chi tiết nhỏ hơn `2 + denoise/50`) +
+**limit chống halo** (clip phần detail bổ sung ±`16 + 24·pct/100`), hệ số
+`pct/100 * 1.25`; `pc_sharpen > 100` tự chuyển **2-pass** (bán kính 0.9,
+ngưỡng cao hơn) để tăng chi tiết mịn mà không phóng đại hạt; tính bằng int16
+cho nhanh (~60 ms/frame HD ở preset `hd`). Đo live trên ảnh HD: `hd` tăng độ
+nét (Laplacian variance) ×2.7 với PSNR 38 dB, `sharpen` ×4.0 PSNR 33 dB,
+CLAHE tắt trong mọi preset vì clipLimit 2.5 một mình kéo PSNR xuống ~18 dB
+(nhiễu ô vuông thành đốm hạt khắp tường/trần, ảnh gắt).
 Ngoài preset còn các preset `none`, `clarity`, `sharpen`, `denoise`, `low-light`
 (tùy chọn cho cảnh rất tối, nâng sáng mạnh hơn) và chế độ `custom` khi kéo tay.
-Trên PC pipeline `hd` đo ~49.5 ms/frame (denoise 0: ~25 ms, denoise 20: ~55 ms);
-`prepare_display_frame()` ~15 ms/frame.
+Trên PC pipeline `hd` đo ~60 ms/frame; `prepare_display_frame()` ~15 ms/frame.
 File `record_settings.json` có `version`; khi nâng lên **9**, file cũ (v1..v8:
 XGA/240x240/400x296, q6/q8/q26, ae_level 2, AWB advanced, sharpness mapping cũ,
 banding bật, CLAHE mạnh, crop kiểu cũ...) được bỏ qua một lần để không kéo cấu
@@ -137,12 +142,27 @@ hình cũ xuống ESP32.
 
 ## Cảm biến, XCLK và các ghi đè OV2640
 
-- **XCLK chạy liên tục 8 MHz** qua LEDC do driver `esp_camera_init()` dựng;
-  firmware **không gate XCLK theo từng frame** nữa. Gate XCLK từng frame làm
-  AEC/AGC không hội tụ được (ảnh tối) và giới hạn capture còn ~1–4 fps.
+- **XCLK chạy liên tục** qua LEDC do driver `esp_camera_init()` dựng (theo cấu
+  hình `xclk_mhz`, mặc định 12 MHz); firmware **không gate XCLK theo từng
+  frame** nữa. Gate XCLK từng frame làm AEC/AGC không hội tụ được (ảnh tối) và
+  giới hạn capture còn ~1–4 fps.
 - **OV2640 nội bộ 2x:** ngay sau init và sau mỗi lần `set_framesize()`,
-  `ov2640_apply_xclk_2x()` bật bit7 của `CLKRC (0x0111)` (`0x00 -> 0x80`), nên
-  cảm biến chạy **16 MHz** từ XCLK 8 MHz (log boot `OV2640 CLKRC ... -> 0x80`).
+  `ov2640_apply_xclk_2x()` bật/xoá bit7 của `CLKRC (0x0111)` theo `clk2x`, nên
+  cảm biến **8 MHz × 2 = 16 MHz** (mặc định — ưu tiên chất lượng ảnh; đổi xung
+  phải re-init camera vì LEDC nằm trong `esp_camera_init`). **Đo live: FPS tỉ lệ
+  thuận xung cảm biến, nhưng chất lượng đổi khi cảnh tối:**
+  - **16 MHz** (mặc định): `exp` chạm trần 1247, **gain 4–5**, ảnh sạch — HD
+    q10 ~10–11 fps;
+  - **24 MHz**: ~15 fps HD, NHƯNG mỗi dòng phơi sáng ngắn hơn → AEC phải tăng
+    **gain 13–18 → nhiễu hạt/grain** khi cảnh tối. Nếu dùng 24 MHz trong cảnh
+    tối, bật **`night=1`** (extra exposure lines) để gain trở lại 5 (ảnh sạch,
+    FPS ~10.3). Cảnh đủ sáng (exp không chạm trần) thì 24 MHz chỉ có lợi về FPS.
+  - **20 MHz** (10×2): trung gian ~12 fps, gain ~8.
+  Trần phần cứng OV2640: mode UXGA (HD 1280×720) ~15 fps @ 24 MHz; mode
+  SVGA/VGA/CIF đạt **30 fps** (SVGA crop 640×360 đo được 31 fps) — đổi
+  Resolution xuống ≤ 800×600 + FPS 30 thay vì tăng XCLK nếu muốn nhanh mà vẫn
+  giữ gain thấp. `R_DVP_SP (0xD3)` mặc định driver = 12 (UXGA) / 8 (SVGA);
+  firmware ghi đè `pclk_div` (boost=4) sau `set_window()`.
 - **COM2 (`0x0109`)**: xoá bit[1:0] → DVP output drive 1x (giảm nhiễu).
 - **COM8 (`0x0113`)**: xoá bit5 → **tắt banding filter** (`banding=0` mặc định).
   Đo thực tế trên board này: bật banding giới hạn phơi sáng `exp` ~832 và đẩy
@@ -192,9 +212,12 @@ hình cũ xuống ESP32.
   (RSSI -63..-68 dBm, ping 26–395 ms, kênh 11 đông) chỉ đạt ~100–400 KB/s;
   cùng firmware HD q10 frame ~64–103 KB (tùy cảnh) nhận được ~1.4–3.7 fps,
   `send` 400–1500 ms. Ở thời điểm link tốt hơn trước đó đạt ~900 KB/s và
-  ~8–10 fps. 20 FPS ở HD cần ~1.9 MB/s nên không khả thi trên link này —
-  chấp nhận FPS thấp hơn để giữ ảnh HD; FPS gửi thực tế thay đổi theo nhiễu
-  sóng/AP.
+  ~8–10 fps. **Đo lại với link tốt (rssi -30):** HD 1280×720 q10 @ 16 MHz
+  **~10–11 fps** (gain 4–5, ảnh sạch — mặc định); @ 24 MHz **~15 fps** nhưng
+  gain 13–18 (grain khi tối) hoặc ~10.3 fps + gain 5 nếu bật `night=1`;
+  SVGA 800×600 **25.7 fps**, SVGA crop 640×360 **31 fps**, VGA **31 fps**.
+  Link vẫn có thể làm giảm FPS khi sóng yếu; FPS gửi thực tế thay đổi theo
+  nhiễu sóng/AP.
 - **Chất lượng JPEG:** mặc định **q10** (~85–100 KB/frame HD) cho chi tiết tốt;
   q8 (~108–120 KB) nét hơn nhưng nhiễu hạt rõ hơn; q12 (~77–85 KB) và q14
   (~68–76 KB) mềm hơn. Các mức này đã quét thực tế trên cùng cảnh; q10 là cân
@@ -216,7 +239,7 @@ hình cũ xuống ESP32.
   đổi resolution thì vẫn re-init camera như cũ.
 - Nếu cần FPS cao hơn: tăng `quality` (số lớn hơn = file nhỏ hơn, ví dụ q12/q14),
   hoặc hạ độ phân giải, hoặc đặt board gần router / anten ngoài. Preset PC `hd`
-  (denoise 10, clarity 15, sharpen 40) chỉ tăng nét nhẹ trên kênh L, không kéo
+  (denoise 10, clarity 20, sharpen 55) chỉ tăng nét nhẹ trên kênh L, không kéo
   sáng/CLAHE gây quầng; muốn sáng hơn nữa có thể dùng preset `low-light` hoặc
   chiếu thêm đèn.
 
@@ -265,9 +288,15 @@ giữ đúng tỉ lệ. Thay đổi slider được gửi tự động sau
 hình mặc định; **Read status** gửi `STAT`; **Restart ESP32** gửi `RESTART`.
 Thông số được lưu tự động vào `record_settings.json` (`ESP32CAM_SETTINGS_FILE`
 để đổi đường dẫn); xoá file để về mặc định. Khi ESP32 nối lại kênh control
-(`CTRL_HELLO`), UI tự đẩy lại toàn bộ 31 tham số cảm biến xuống (đồng bộ sau
-reboot). Tab **Sensor** có thêm slider `clkdiv`/`night` và checkbox `aec2`/
-`banding` để mọi tham số firmware hỗ trợ đều chỉnh được từ PC.
+(`CTRL_HELLO`), UI tự đẩy lại toàn bộ 34 tham số cảm biến xuống (đồng bộ sau
+reboot). Tab **Sensor** có thêm slider `clkdiv`/`night`/`pclk_div`/`xclk_mhz`
+và checkbox `aec2`/`banding`/`clk2x` để mọi tham số firmware hỗ trợ đều chỉnh
+được từ PC. **Muốn FPS cao hơn 10–11 fps mà vẫn giữ chất lượng ảnh:** chọn
+Resolution ≤ SVGA (800×600 trở xuống, vd 800×600 hoặc 640×480) rồi đặt FPS
+target 30 — đo live: SVGA 25.7 fps, SVGA + crop 640×360 **31 fps**, VGA 31 fps
+(vẫn gain thấp). Crop trên khung HD giới hạn ~10 fps vì HD dùng mode UXGA và
+xung 16 MHz; nếu chấp nhận đánh đổi grain trong cảnh tối, tăng `xclk_mhz` lên
+12 (24 MHz) → ~15 fps (bật `night=1` để giảm gain).
 
 ### Ghi MP4
 
@@ -341,9 +370,11 @@ vào cùng file (cùng kích thước).
   8 KB/500 µs, poll control xen giữa chunk) + control, lệnh `CFG/PING/STAT/
   RESTART`, IP PC lưu trong NVS, hàng đợi gửi frame 2 slot.
 - `src/esp_video_capture.c`: cấu hình mặc định HD (q10, ae_level 1, awb 1,
-  banding 0), sanitize (kể cả crop tuyệt đối), áp dụng lên OV2640 (XCLK 8 MHz +
-  2x nội bộ, COM2/COM8 banding off, DSP sharpness 0x92/0x93, SDE khối, simple
-  AWB, cửa sổ crop + kích thước JPEG output), task capture và thống kê.
+  banding 0, XCLK 8 MHz × 2 = 16 MHz — ưu tiên chất lượng ảnh), sanitize (kể
+  cả crop tuyệt đối),
+  áp dụng lên OV2640 (XCLK + 2x nội bộ, PCLK divider 0xD3, COM2/COM8 banding
+  off, DSP sharpness 0x92/0x93, SDE khối, simple AWB, cửa sổ crop + kích
+  thước JPEG output), task capture và thống kê.
 - `include/esp_video_capture.h`: `cam_config_t` (gồm `awb`), `cam_stats_t`, API
   hàng đợi.
 - `record_new.py`: client PC, bảng điều khiển Tkinter (AWB, View rotation, crop

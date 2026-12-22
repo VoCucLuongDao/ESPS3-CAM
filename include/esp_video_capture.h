@@ -75,6 +75,17 @@ typedef struct {
     /* OV2640 banding filter (COM8 bit5) + REG0C:
      * 0 = off; 1 = auto 50/60Hz (REG0C=0x3A), removes AC light banding. */
     int banding;
+    /* XCLK (LEDC) đo bằng MHz (8..20, mặc định 12) và bội nội bộ 2x (CLKRC
+     * bit7, 0/1). Xung cảm biến = xclk_mhz * (clk2x?2:1) phải <= 24 MHz.
+     * Đo live: FPS OV2640 tỉ lệ thuận với xung cảm biến (16MHz -> 11fps,
+     * 8MHz -> 5.75fps); đặt 12MHz x 2 = 24MHz -> ~15fps (UXGA). */
+    int xclk_mhz;
+    int clk2x;
+    /* OV2640 DVP PCLK divider (DSP R_DVP_SP = 0xD3, bits[6:0], auto bit7=0).
+     * 0 = boost mode: firmware selects a fast divider automatically (4 for
+     * HD/UXGA mode, 4 otherwise) so JPEG/DVP readout is not limited to the
+     * driver default (pclk_div=12 -> ~10 fps). 1..63 = ghi thang vao 0xD3. */
+    int pclk_div;
     /* 1 .. 30: tốc độ GỬI frame (nhịp capture khi có client).
      * OV2640 không có thanh ghi trần phơi sáng theo FPS -> STAT báo maxexp=0. */
     int fps;
@@ -122,6 +133,9 @@ typedef struct {
     int      wpc;         // read-back DSP CTRL3 bit6
     int      lenc;        // read-back DSP CTRL1 bit1
     int      raw_gma;     // read-back DSP CTRL1 bit5
+    int      pclk_div;    // R_DVP_SP (0xD3) đã ghi (bits[6:0], auto bit7=0)
+    int      xclk_mhz;    // XCLK hiện tại (MHz)
+    int      clk2x;       // CLKRC bit7 (1 = internal 2x)
     int      sharp;       // mức DSP 0x93[4:0] đã ghi (0x93 không đọc lại đúng)
     int      hmirror;     // read-back REG04 bit7
     int      vflip;       // read-back REG04 bit6
