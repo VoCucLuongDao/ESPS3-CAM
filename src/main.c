@@ -23,14 +23,24 @@ void app_main(void)
     ESP_LOGE(TAG, "############ Wellcome to ESP32S3-CAM ############");
 
     wifi_init_sta();
-    if (xTaskCreatePinnedToCore(video_stream_task, "video_stream_task", 4096, NULL, 10, NULL, tskNO_AFFINITY) != pdPASS){
+    if (xTaskCreatePinnedToCore(video_stream_task, "video_stream_task", 4096, NULL, 10, NULL, tskNO_AFFINITY) != pdPASS)
+    {
         ESP_LOGE(TAG, "Khong tao duoc task mang");
     }
 
     camera_config_defaults();
-    if (xTaskCreatePinnedToCore(camera_capture_individual_task, "indiv_capture_task", 4096, NULL, 10, NULL, tskNO_AFFINITY) != pdPASS) {
+    if (xTaskCreatePinnedToCore(camera_capture_individual_task, "indiv_capture_task", 4096, NULL, 10, NULL, tskNO_AFFINITY) != pdPASS)
+    {
         ESP_LOGE(TAG, "Khong tao duoc task camera - van chay task mang");
     }
-
-    while (1) { vTaskDelay(pdMS_TO_TICKS(1000));}
+    uint32_t cnt = 0;
+    while (1)
+    {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        cnt++;
+        if(cnt > 60*60*24)
+        {
+            esp_restart();
+        }
+    }
 }

@@ -69,13 +69,14 @@ typedef struct {
     int aec2;            //  0 / 1  alternate DSP AEC mode (OV2640 CTRL0 bit6 via set_aec2)
     /* Experimental OV2640 low-light timing (app note 4.2 + 14):
      * clkdiv 0..7 -> CLK = XVCLK*2/(clkdiv+1); night 0=off, 1..3 = dummy-frame
-     * control COM1[7:6] = 01/10/11 (allow 1/3/7 dummy frames). */
+     * control COM1[7:6] = 01/10/11 (allow 1/3/7 dummy frames). Mac dinh 1:
+     * auto frame rate + extra lines giup giam gain/nhieu khi thieu sang. */
     int clkdiv;
     int night;
     /* OV2640 banding filter (COM8 bit5) + REG0C:
      * 0 = off; 1 = auto 50/60Hz (REG0C=0x3A), removes AC light banding. */
     int banding;
-    /* XCLK (LEDC) đo bằng MHz (8..20, mặc định 12) và bội nội bộ 2x (CLKRC
+    /* XCLK (LEDC) đo bằng MHz (8..20, mặc định 8) và bội nội bộ 2x (CLKRC
      * bit7, 0/1). Xung cảm biến = xclk_mhz * (clk2x?2:1) phải <= 24 MHz.
      * Đo live: FPS OV2640 tỉ lệ thuận với xung cảm biến (16MHz -> 11fps,
      * 8MHz -> 5.75fps); đặt 12MHz x 2 = 24MHz -> ~15fps (UXGA). */
@@ -93,7 +94,8 @@ typedef struct {
      * Left < Right, Bottom < Top, Bottom/Top tính từ đáy; mỗi cạnh trong
      * [0, width-1] / [0, height-1]. Giá trị vượt max bị kẹp; cặp sai thứ tự
      * được sửa (Left>=Right -> Right-1, nếu Right=0 thì Right=1; tương tự
-     * Bottom/Top). Cả 4 = 0 coi như full khung. Firmware đặt cửa sổ RAW +
+     * Bottom/Top). Cả 4 = 0 coi như full khung. Mặc định (HD 1280x720):
+     * Left=0, Right=1279, Bottom=180, Top=420. Firmware đặt cửa sổ RAW +
      * output JPEG nhỏ hơn trên cảm biến (output thực bội 16x8, tối thiểu
      * 96x96); PC chỉ xoay + contain-scale. */
     int crop_left;

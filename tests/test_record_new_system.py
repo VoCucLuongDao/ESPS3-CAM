@@ -135,6 +135,8 @@ class CfgCoverageTests(unittest.TestCase):
             self.assertIn(key, {n for n, *_ in record_new.SLIDERS})
         self.assertEqual(record_new.DEFAULTS["aec2"], 0)
         self.assertEqual(record_new.DEFAULTS["banding"], 0)
+        # night=1: auto-frame-rate extra lines giam gain/nhieu khi thieu sang.
+        self.assertEqual(record_new.DEFAULTS["night"], 1)
 
 
 class StreamReaderTests(unittest.TestCase):
@@ -166,6 +168,43 @@ class StreamReaderTests(unittest.TestCase):
 
 
 class VideoFramingTests(unittest.TestCase):
+    def test_new_session_clears_stale_frames_and_guards_old_session(self):
+        link = record_new.CameraLink(status_cb=lambda _t: None)
+        link._conn_event.set()
+        # A leftover frame from the previous session must not reach the new one.
+        link.frames.put(b"stale-old-session")
+        old = socket.socket()
+        link.video_conn = old
+        link.video_connected = True
+        pair = TcpPair()
+        jpeg = _make_jpeg()
+        body = struct.pack("<I", 1) + jpeg
+        payload = struct.pack("<I", len(body)) + body
+
+        def host():
+            line = b""
+            while b"\n" not in line:
+                line += pair.client.recv(64)
+            pair.client.sendall(b"AUTH_OK\n")
+            pair.client.sendall(payload)
+            time.sleep(0.4)
+            pair.client.close()
+
+        t = threading.Thread(target=host, daemon=True)
+        t.start()
+        session = threading.Thread(target=self._start_session,
+                                   args=(link, pair.server), daemon=True)
+        session.start()
+        t.join(timeout=5)
+        session.join(timeout=5)
+        pair.close()
+        frames = []
+        while not link.frames.empty():
+            frames.append(link.frames.get_nowait())
+        self.assertEqual(frames, [jpeg])
+        self.assertNotIn(b"stale-old-session", frames)
+        self.assertFalse(link.video_connected)
+
     def _start_session(self, link, client_sock):
         link._video_session(client_sock, ("127.0.0.1", 1234))
 
@@ -307,6 +346,24 @@ class CtrlWatchdogTests(unittest.TestCase):
         pair.close()
 
 
+class RecordFpsChoiceTests(unittest.TestCase):
+    def test_uses_measured_fps_even_below_five(self):
+        self.assertEqual(record_new._choose_record_fps(2.6, 20), 3)
+        self.assertEqual(record_new._choose_record_fps(3.26, 20), 3)
+        self.assertEqual(record_new._choose_record_fps(8.4, 20), 8)
+
+    def test_falls_back_to_target_when_unmeasured(self):
+        self.assertEqual(record_new._choose_record_fps(0.0, 20), 20)
+        self.assertEqual(record_new._choose_record_fps(-1.0, 15), 15)
+        self.assertEqual(record_new._choose_record_fps(float("nan"), 12), 12)
+
+    def test_clamps_to_one_through_thirty(self):
+        self.assertEqual(record_new._choose_record_fps(0.2, 20), 1)
+        self.assertEqual(record_new._choose_record_fps(99.0, 20), 30)
+        self.assertEqual(record_new._choose_record_fps(0.0, 500), 30)
+        self.assertEqual(record_new._choose_record_fps("bad", 0), 1)
+
+
 class RecordWriterTests(unittest.TestCase):
     def _panel_with_writer(self, writer, size):
         panel = object.__new__(record_new.ControlPanel)
@@ -427,6 +484,79 @@ class FilterImprovementTests(unittest.TestCase):
         self.assertGreaterEqual(int(limited[16, 15]), 40 - 8)
         self.assertLessEqual(int(limited[16, 16]), 220 + 8)
 
+    def test_clarity_limit_suppresses_halo(self):
+        if not _REAL_CV2:
+            return
+        img = np.full((32, 32, 3), 40, dtype=np.uint8)
+        img[:, 16:] = 220
+        free = record_new._luma_adjust(img, clarity=1.5,
+                                       clarity_threshold=2.0)
+        limited = record_new._luma_adjust(img, clarity=1.5,
+                                          clarity_threshold=2.0,
+                                          clarity_limit=8.0)
+        self.assertLess(int(free[16, 15, 0]), int(limited[16, 15, 0]))
+        self.assertGreaterEqual(int(limited[16, 15, 0]), 40 - 12)
+        self.assertLessEqual(int(limited[16, 16, 0]), 220 + 12)
+
+    def test_apply_pc_image_guards_clarity(self):
+        if not _REAL_CV2:
+            return
+        calls = []
+        orig = record_new._unsharp_gray
+
+        def spy(gray, sigma, amount, threshold=0.0, limit=0.0):
+            calls.append((sigma, amount, threshold, limit))
+            return orig(gray, sigma, amount, threshold=threshold, limit=limit)
+
+        frame = np.full((16, 16, 3), 128, dtype=np.uint8)
+        with mock.patch.object(record_new, "_unsharp_gray", spy):
+            record_new.apply_pc_image(frame, {
+                "pc_clarity": 20, "pc_sharpen": 55, "pc_denoise": 10,
+            })
+        self.assertGreaterEqual(len(calls), 2)
+        sigma, amount, threshold, limit = calls[0]
+        self.assertEqual(sigma, 3.0)
+        self.assertAlmostEqual(amount, 0.20 * 1.2)
+        self.assertAlmostEqual(threshold, 2.0 + 10 / 50.0)
+        self.assertAlmostEqual(limit, 12.0 + 12.0 * 0.20)
+
+    def test_center_detail_mask_prioritizes_center(self):
+        if not _REAL_CV2:
+            return
+        mask = record_new._center_detail_mask(400, 1280)
+        self.assertEqual(mask.shape, (400, 1280))
+        self.assertEqual(mask.dtype, np.uint8)
+        self.assertGreaterEqual(int(mask[200, 640]), 254)
+        edge = int(mask[200, 0])
+        corner = int(mask[0, 0])
+        self.assertLess(edge, 150)
+        self.assertLessEqual(abs(edge - corner), 40)
+        vals = [int(mask[200, x])
+                for x in (640, 720, 800, 900, 1000, 1100, 1200, 1279)]
+        self.assertEqual(vals, sorted(vals, reverse=True))
+        self.assertGreater(vals[0], vals[-1])
+
+    def test_apply_pc_image_center_sharpened_more_than_edges(self):
+        if not _REAL_CV2:
+            return
+        rng = np.random.default_rng(7)
+        tex = rng.integers(80, 170, size=(160, 240), dtype=np.uint8)
+        frame = cv2.cvtColor(tex, cv2.COLOR_GRAY2BGR)
+        out = record_new.apply_pc_image(frame, {
+            "pc_sharpen": 80, "pc_clarity": 25, "pc_denoise": 0,
+        })
+        src = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        dst = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        def ratio(y0, y1, x0, x1):
+            return (float(np.var(dst[y0:y1, x0:x1])) /
+                    max(float(np.var(src[y0:y1, x0:x1])), 1e-6))
+
+        center = ratio(60, 100, 100, 140)
+        corner = ratio(0, 40, 0, 40)
+        self.assertGreater(center, corner)
+        self.assertGreater(center, 1.0)
+
     def test_luma_adjust_two_pass_and_radius(self):
         if not _REAL_CV2:
             return
@@ -457,7 +587,267 @@ class FilterImprovementTests(unittest.TestCase):
         self.assertEqual(called, [3, 5])
 
     def test_settings_version_bumped(self):
-        self.assertGreaterEqual(record_new.SETTINGS_VERSION, 9)
+        self.assertGreaterEqual(record_new.SETTINGS_VERSION, 12)
+
+    def test_hd_preset_is_sharper_default(self):
+        hd = record_new.FILTER_PRESETS["hd"]
+        self.assertEqual(hd["pc_denoise"], 15)
+        self.assertEqual(hd["pc_clarity"], 25)
+        self.assertEqual(hd["pc_sharpen"], 80)
+        self.assertEqual(hd["pc_bright"], 8)
+        self.assertEqual(hd["pc_gamma"], 90)
+        self.assertEqual(record_new.PC_DEFAULTS["pc_denoise"], 15)
+        self.assertEqual(record_new.PC_DEFAULTS["pc_clarity"], 25)
+        self.assertEqual(record_new.PC_DEFAULTS["pc_sharpen"], 80)
+        self.assertEqual(record_new.PC_DEFAULTS["pc_bright"], 8)
+        self.assertEqual(record_new.PC_DEFAULTS["pc_gamma"], 90)
+        self.assertEqual(record_new.DEFAULT_FILTER_MODE, "hd")
+
+    def test_default_crop_is_middle_strip_180_to_420(self):
+        self.assertEqual(record_new.DEFAULTS["crop_left"], 0)
+        self.assertEqual(record_new.DEFAULTS["crop_right"], 1279)
+        self.assertEqual(record_new.DEFAULTS["crop_bottom"], 180)
+        self.assertEqual(record_new.DEFAULTS["crop_top"], 420)
+        self.assertEqual(record_new._default_crop_for_dims(1280, 720),
+                         (0, 1279, 180, 420))
+        self.assertEqual(record_new._default_crop_for_dims(1024, 768),
+                         (0, 1023, 180, 420))
+        self.assertEqual(record_new._default_crop_for_dims(640, 480),
+                         (0, 639, 180, 420))
+        # Resolution lower than Top=420 cannot contain the strip -> full frame.
+        self.assertEqual(record_new._default_crop_for_dims(480, 320),
+                         (0, 479, 0, 319))
+
+
+class SettingsMigrationTests(unittest.TestCase):
+    def test_v9_keeps_user_settings_and_upgrades_night(self):
+        old = {
+            "version": 9,
+            "sensor": {"night": 0, "crop_right": 1279, "crop_top": 640,
+                       "crop_bottom": 240, "quality": 10},
+            "view_rotate": 180,
+            "filter": "custom",
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual(out["version"], record_new.SETTINGS_VERSION)
+        self.assertEqual(out["sensor"]["night"], 1)
+        # User crop/rotation/filter must survive the migration.
+        self.assertEqual(out["sensor"]["crop_top"], 640)
+        self.assertEqual(out["sensor"]["crop_bottom"], 240)
+        self.assertEqual(out["sensor"]["quality"], 10)
+        self.assertEqual(out["view_rotate"], 180)
+        self.assertEqual(out["filter"], "custom")
+        self.assertEqual(old["sensor"]["night"], 0)  # input not mutated
+
+    def test_v9_explicit_nonzero_night_kept(self):
+        out = record_new._migrate_settings(
+            {"version": 9, "sensor": {"night": 3}})
+        self.assertEqual(out["sensor"]["night"], 3)
+
+    def test_v10_legacy_hd_custom_gets_new_defaults_keeps_rest(self):
+        old = {
+            "version": 10,
+            "sensor": {"night": 1, "framesize": 12, "aec": 0,
+                       "crop_right": 1023, "crop_top": 767},
+            "view_rotate": 180,
+            "filter": "custom",
+            "pc": {"pc_bright": -1, "pc_contrast": 100, "pc_gamma": 100,
+                   "pc_clarity": 20, "pc_sharpen": 55, "pc_denoise": 10,
+                   "pc_crop": 0, "pc_clahe": 0},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual(out["version"], record_new.SETTINGS_VERSION)
+        self.assertEqual(out["pc"]["pc_denoise"], 15)
+        self.assertEqual(out["pc"]["pc_clarity"], 25)
+        self.assertEqual(out["pc"]["pc_sharpen"], 80)
+        self.assertEqual(out["pc"]["pc_bright"], 8)
+        self.assertEqual(out["pc"]["pc_gamma"], 90)
+        # Other saved preferences and raw sensor settings are preserved.
+        self.assertEqual(out["filter"], "custom")
+        self.assertEqual(out["view_rotate"], 180)
+        self.assertEqual(out["sensor"]["framesize"], 12)
+        # Old full-frame default crop -> new default strip for XGA width.
+        self.assertEqual(out["sensor"]["crop_top"], 420)
+        self.assertEqual(out["sensor"]["crop_bottom"], 180)
+        self.assertEqual(out["sensor"]["crop_right"], 1023)
+        # Input not mutated, including nested dicts.
+        self.assertEqual(old["pc"]["pc_sharpen"], 55)
+        self.assertEqual(old["pc"]["pc_bright"], -1)
+        self.assertEqual(old["sensor"]["crop_top"], 767)
+        self.assertEqual(old["version"], 10)
+
+    def test_v10_hd_and_sharpen_presets_upgraded(self):
+        for flt, expected in (("hd", (15, 25, 80)),
+                              ("sharpen", (20, 25, 100))):
+            old = {
+                "version": 10,
+                "filter": flt,
+                "sensor": {"night": 0},
+                "pc": {"pc_bright": 0, "pc_denoise": 10 if flt == "hd" else 20,
+                       "pc_clarity": 20 if flt == "hd" else 25,
+                       "pc_sharpen": 55 if flt == "hd" else 70},
+            }
+            out = record_new._migrate_settings(old)
+            self.assertEqual(
+                (out["pc"]["pc_denoise"], out["pc"]["pc_clarity"],
+                 out["pc"]["pc_sharpen"]), expected)
+            if flt == "hd":
+                self.assertEqual(out["pc"]["pc_bright"], 8)
+                self.assertEqual(out["pc"]["pc_gamma"], 90)
+            else:
+                self.assertEqual(out["pc"]["pc_bright"], 0)
+                self.assertEqual(out["pc"].get("pc_gamma", 100), 100)
+            # night=0 chosen after v10 default became 1 must be kept.
+            self.assertEqual(out["sensor"]["night"], 0)
+            # Missing crop = legacy all-zero full frame -> new HD strip.
+            self.assertEqual(out["sensor"]["crop_bottom"], 180)
+            self.assertEqual(out["sensor"]["crop_top"], 420)
+
+    def test_v11_full_crop_and_hd_custom_get_new_defaults(self):
+        old = {
+            "version": 11,
+            "sensor": {"framesize": 12, "crop_left": 0, "crop_right": 1023,
+                       "crop_bottom": 0, "crop_top": 767},
+            "view_rotate": 180,
+            "filter": "custom",
+            "pc": {"pc_bright": -1, "pc_gamma": 100, "pc_denoise": 15,
+                   "pc_clarity": 25, "pc_sharpen": 80, "pc_crop": 0},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual(out["version"], record_new.SETTINGS_VERSION)
+        self.assertEqual(out["sensor"]["crop_left"], 0)
+        self.assertEqual(out["sensor"]["crop_right"], 1023)
+        self.assertEqual(out["sensor"]["crop_bottom"], 180)
+        self.assertEqual(out["sensor"]["crop_top"], 420)
+        self.assertEqual(out["pc"]["pc_bright"], 8)
+        self.assertEqual(out["pc"]["pc_gamma"], 90)
+        self.assertEqual(out["pc"]["pc_clarity"], 25)
+        self.assertEqual(out["pc"]["pc_sharpen"], 80)
+        self.assertEqual(out["view_rotate"], 180)
+        self.assertEqual(old["sensor"]["crop_top"], 767)  # input untouched
+
+    def test_v11_custom_crop_and_brightness_preserved(self):
+        old = {
+            "version": 11,
+            "sensor": {"framesize": 13, "crop_left": 0, "crop_right": 1279,
+                       "crop_bottom": 100, "crop_top": 640},
+            "filter": "custom",
+            "pc": {"pc_bright": -3, "pc_gamma": 95, "pc_denoise": 15,
+                   "pc_clarity": 25, "pc_sharpen": 80},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual((out["sensor"]["crop_left"],
+                          out["sensor"]["crop_right"],
+                          out["sensor"]["crop_bottom"],
+                          out["sensor"]["crop_top"]),
+                         (0, 1279, 100, 640))
+        self.assertEqual(out["pc"]["pc_bright"], -3)
+        self.assertEqual(out["pc"]["pc_gamma"], 95)
+
+    def test_v11_hd_preset_gets_new_brightness_keeps_pc_crop(self):
+        old = {
+            "version": 11,
+            "filter": "hd",
+            "sensor": {"framesize": 13, "crop_left": 0, "crop_right": 1279,
+                       "crop_bottom": 0, "crop_top": 719},
+            "pc": {"pc_bright": 0, "pc_contrast": 100, "pc_gamma": 100,
+                   "pc_denoise": 15, "pc_clarity": 25, "pc_sharpen": 80,
+                   "pc_crop": 7, "pc_clahe": 0},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual(out["pc"]["pc_bright"], 8)
+        self.assertEqual(out["pc"]["pc_gamma"], 90)
+        self.assertEqual(out["pc"]["pc_crop"], 7)
+        self.assertEqual(out["sensor"]["crop_bottom"], 180)
+        self.assertEqual(out["sensor"]["crop_top"], 420)
+
+    def test_v11_intermediate_strip_320_480_upgraded_to_180_420(self):
+        old = {
+            "version": 11,
+            "filter": "hd",
+            "sensor": {"framesize": 12, "crop_left": 0, "crop_right": 1023,
+                       "crop_bottom": 320, "crop_top": 480},
+            "view_rotate": 180,
+            "pc": {"pc_bright": 0, "pc_gamma": 100, "pc_denoise": 15,
+                   "pc_clarity": 25, "pc_sharpen": 80},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual((out["sensor"]["crop_left"],
+                          out["sensor"]["crop_right"],
+                          out["sensor"]["crop_bottom"],
+                          out["sensor"]["crop_top"]),
+                         (0, 1023, 180, 420))
+        self.assertEqual(out["pc"]["pc_bright"], 8)
+        self.assertEqual(out["pc"]["pc_gamma"], 90)
+        self.assertEqual(out["view_rotate"], 180)
+        self.assertEqual(old["sensor"]["crop_bottom"], 320)  # input untouched
+
+    def test_v10_other_custom_filter_untouched(self):
+        old = {
+            "version": 10,
+            "filter": "custom",
+            "pc": {"pc_denoise": 40, "pc_clarity": 15, "pc_sharpen": 30},
+        }
+        out = record_new._migrate_settings(old)
+        self.assertEqual(out["version"], record_new.SETTINGS_VERSION)
+        self.assertEqual(out["pc"]["pc_denoise"], 40)
+        self.assertEqual(out["pc"]["pc_clarity"], 15)
+        self.assertEqual(out["pc"]["pc_sharpen"], 30)
+
+    def test_current_version_is_not_mutated(self):
+        data = {"version": record_new.SETTINGS_VERSION,
+                "sensor": {"night": 0}}
+        out = record_new._migrate_settings(data)
+        self.assertIs(out, data)
+        self.assertEqual(out["sensor"]["night"], 0)
+
+    def test_old_or_invalid_settings_rejected(self):
+        self.assertIsNone(record_new._migrate_settings({"version": 8}))
+        self.assertIsNone(record_new._migrate_settings(None))
+        self.assertIsNone(record_new._migrate_settings({"version": "x"}))
+
+
+class TemporalDenoiseTests(unittest.TestCase):
+    def test_temporal_denoise_reduces_static_noise(self):
+        if not _REAL_CV2:
+            return
+        rng = np.random.default_rng(1)
+        base = np.full((48, 48, 3), 100, dtype=np.uint8)
+        params = {"pc_denoise": 20}
+        frames = [
+            np.clip(base.astype(np.int16) + rng.normal(0, 8, base.shape),
+                    0, 255).astype(np.uint8)
+            for _ in range(8)
+        ]
+        state = {}
+        outs = [record_new.apply_pc_image(f, params, temporal=state)
+                for f in frames]
+        single = record_new.apply_pc_image(frames[-1], params)
+        g_out = cv2.cvtColor(outs[-1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        g_one = cv2.cvtColor(single, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        self.assertLess(float(g_out.std()), float(g_one.std()) * 0.9)
+
+    def test_temporal_denoise_does_not_ghost_motion(self):
+        if not _REAL_CV2:
+            return
+        params = {"pc_denoise": 20}
+        a = np.full((64, 64, 3), 60, dtype=np.uint8)
+        b = a.copy()
+        b[20:44, 20:44] = 200
+        state = {}
+        record_new.apply_pc_image(a, params, temporal=state)
+        out = record_new.apply_pc_image(b, params, temporal=state)
+        self.assertGreater(int(out[32, 32, 0]), 150)
+        self.assertLess(int(out[5, 5, 0]), 90)
+
+    def test_temporal_state_cleared_when_denoise_off(self):
+        if not _REAL_CV2:
+            return
+        frame = np.full((32, 32, 3), 100, dtype=np.uint8)
+        state = {"y": frame[:, :, 0].copy(), "cr": frame[:, :, 0].copy(),
+                 "cb": frame[:, :, 0].copy(), "t": time.monotonic()}
+        record_new.apply_pc_image(frame, {"pc_denoise": 0}, temporal=state)
+        self.assertEqual(state, {})
 
 
 class ScheduleTests(unittest.TestCase):
@@ -586,6 +976,55 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertEqual((p["crop_left"], p["crop_right"],
                           p["crop_bottom"], p["crop_top"]),
                          (0, 1279, 0, 719))
+
+
+class FirmwareApplyRegressionTests(unittest.TestCase):
+    """Firmware apply path must not swallow configs or skip manual values."""
+
+    def setUp(self):
+        self.src = open(os.path.join(ROOT, "src", "esp_video_capture.c"),
+                        encoding="utf-8").read()
+
+    def test_firmware_boot_default_crop_matches_python(self):
+        self.assertIn(".crop_right   = 1279,", self.src)
+        self.assertIn(".crop_top     = 420,", self.src)
+        self.assertIn(".crop_bottom  = 180,", self.src)
+
+    def test_manual_aec_agc_rewritten_on_auto_to_manual_switch(self):
+        # Auto AEC/AGC overwrite sensor exposure/gain registers while
+        # _applied_cfg still holds the configured manual values. Switching
+        # back to manual must write those values even if they did not change.
+        self.assertIn(
+            "if (!c->aec && (CFG_CHANGED(aec) || CFG_CHANGED(aec_value)))",
+            self.src)
+        self.assertIn(
+            "if (!c->agc && (CFG_CHANGED(agc) || CFG_CHANGED(agc_gain)))",
+            self.src)
+
+    def test_camera_init_consumes_pending_config_atomically(self):
+        # A CFG arriving during esp_camera_init()/1500 ms settle delay must not
+        # be overwritten by an older snapshot and then cleared as dirty.
+        self.assertIn(
+            "if (!camera_config_take_pending(&cfg))\n"
+            "            camera_config_get(&cfg);",
+            self.src)
+        self.assertNotIn("camera_apply_cfg(s, &cfg, geometry_done);\n"
+                         "        camera_config_take_pending(&cfg);",
+                         self.src)
+
+    def test_manual_aec_disables_night_extra_lines_and_dummy_frames(self):
+        # night=1 leaves auto-frame-rate extra lines (EXL) and dummy frames;
+        # with manual exposure (aec=0) EXL is never auto-cleared, so aec_value
+        # is silently extended (791 + 1248 lines) and FPS gets stuck ~3.3
+        # regardless of crop/JPEG size. Manual AEC must force fixed timing.
+        self.assertIn("if (!aec_auto)\n        night = 0;", self.src)
+        self.assertIn(
+            "CFG_CHANGED(clkdiv) || CFG_CHANGED(night) || CFG_CHANGED(aec)",
+            self.src)
+        self.assertIn(
+            "ov2640_apply_timing(s, c->clkdiv, c->night, c->aec != 0);",
+            self.src)
+        self.assertIn(".night        = 1,", self.src)
 
 
 class RecordSegmentTests(unittest.TestCase):

@@ -269,14 +269,23 @@ static void ov2640_apply_image_quality(sensor_t *s, int awb, int denoise, int sh
 /* Low-light timing per OV2640 datasheet/app note 4.2/14.1:
  * CLKRC[7]=1 (internal 2x), CLKRC[5:0]=clkdiv divides sensor clock.
  * COM1 (0x03 bank1) bits[7:6]: dummy frame control 00=off, 01=1, 10=3, 11=7.
- * REG 0x0F (bank1) = 0x4B enables auto-frame-rate night mode (app note). */
-static void ov2640_apply_timing(sensor_t *s, int clkdiv, int night)
+ * REG 0x0F (bank1) = 0x4B enables auto-frame-rate night mode (app note).
+ *
+ * Night mode (auto frame rate + extra lines) only works with auto exposure:
+ * it relies on AEC to adjust 0x2D/0x2E. Khi aec=0 (thủ công), nếu vẫn để
+ * night bật thì EXL cũ từ lần auto trước (vd 1248) không được xoá, cộng dồn
+ * với aec_value (vd 791 + 1248 = 2039 dòng) và dummy frame làm frame ~300 ms
+ * -> FPS kẹt ~3.3 bất kể crop/JPEG. Vì vậy aec_auto=false ép night=0:
+ * xoá EXL, tắt dummy frame/auto-frame-rate để aec_value là phơi sáng thật. */
+static void ov2640_apply_timing(sensor_t *s, int clkdiv, int night, bool aec_auto)
 {
     if (s == NULL) return;
     if (clkdiv < 0) clkdiv = 0;
     if (clkdiv > 7) clkdiv = 7;
     if (night < 0) night = 0;
     if (night > 3) night = 3;
+    if (!aec_auto)
+        night = 0;
     uint8_t clkrc = (uint8_t)((_cfg_clk2x ? 0x80 : 0x00) | (clkdiv & 0x07));
     s->set_reg(s, 0x0111, 0xFF, clkrc);
     int com1 = s->get_reg(s, 0x0103, 0xFF);
@@ -725,7 +734,10 @@ void camera_config_defaults(void)
         .raw_gma      = 1,
         .aec2         = 0,
         .clkdiv       = 0,
-        .night        = 0,
+        .night        = 1,              // 1 = auto-frame-rate + extra lines (0x2D/0x2E) khi aec=1:
+                                        //   AEC keo dai phoi sang thay vi day gain -> giam grain,
+                                        //   JPEG nho hon (live: gain 49->4-9, ~50KB->~31KB, send 250ms->0)
+                                        //   Firmware ep night=0 khi aec=0 (manual exposure).
         .pclk_div     = 0,              // 0 = boost: firmware dat PCLK divider nhanh (4) cho JPEG/DVP
         .xclk_mhz     = 8,              // XCLK 8MHz x 2 noi bo = 16 MHz: UU TIEN CHAT LUONG
                                         //   (do live: 16MHz exp cham tran 1247, gain 4-5, anh
@@ -738,10 +750,14 @@ void camera_config_defaults(void)
                                         // sinh nhieu cham xanh o vung toi; tat cho anh sach/tu nhien
                                         // hon (exp~1125-1247, gain thap). Van chinh duoc qua CFG.
         .fps          = 20,
+        /* Mac dinh moi: dai giua Bottom=180..Top=420 tren frame RAW HD
+         * 1280x720 -> Left=0, Right=1279, Bottom=180, Top=420 (1280x240).
+         * Giong DEFAULTS/_init_crop_defaults() cua record_new.py; resolution
+         * thap hon (h <= 420, tuc 480x320 tro xuong) phia PC fallback full khung. */
         .crop_left    = 0,
-        .crop_right   = 0,
-        .crop_top     = 0,
-        .crop_bottom  = 0,
+        .crop_right   = 1279,
+        .crop_top     = 420,
+        .crop_bottom  = 180,
     };
 
     if (_cfg_mutex != NULL) {
@@ -1134,18 +1150,22 @@ static void camera_apply_cfg(sensor_t *s, const cam_config_t *c, bool geometry_d
     }
     if (CFG_CHANGED(aec))
         s->set_exposure_ctrl(s, c->aec ? 1 : 0);
-    if (!c->aec && CFG_CHANGED(aec_value))
+    /* Khi chuyển auto -> thủ công, driver AEC đã ghi đè thanh ghi phơi sáng
+     * theo cảnh hiện tại; _applied_cfg vẫn giữ aec_value cũ nên nếu chỉ so
+     * sánh giá trị sẽ bỏ qua và cảm biến kẹt ở giá trị auto. Luôn ghi lại giá
+     * trị thủ công khi đổi chế độ hoặc đổi giá trị. */
+    if (!c->aec && (CFG_CHANGED(aec) || CFG_CHANGED(aec_value)))
         s->set_aec_value(s, c->aec_value);      // 0x3500/0x3501/0x3502
     if (CFG_CHANGED(agc))
         s->set_gain_ctrl(s, c->agc ? 1 : 0);
-    if (!c->agc && CFG_CHANGED(agc_gain))
+    if (!c->agc && (CFG_CHANGED(agc) || CFG_CHANGED(agc_gain)))
         s->set_agc_gain(s, c->agc_gain);        // 0x350A/0x350B
     if (CFG_CHANGED(aec2))
         s->set_aec2(s, c->aec2);
     if (CFG_CHANGED(banding))
         ov2640_apply_banding(s, c->banding);
-    if (CFG_CHANGED(clkdiv) || CFG_CHANGED(night))
-        ov2640_apply_timing(s, c->clkdiv, c->night);
+    if (CFG_CHANGED(clkdiv) || CFG_CHANGED(night) || CFG_CHANGED(aec))
+        ov2640_apply_timing(s, c->clkdiv, c->night, c->aec != 0);
     if (CFG_CHANGED(pclk_div))
         ov2640_apply_pclk_div(s, c->pclk_div);
 
@@ -1245,7 +1265,8 @@ bool camera_init(esp_video_capture_t* cap)
         s->set_reg(s, 0x0109, 0x03, 0x00); /* COM2: DVP output drive 1x (giam nhieu) */
         ov2640_apply_xclk_2x(s);           /* XCLK theo cấu hình xclk_mhz x clk2x (<=24 MHz) */
         ov2640_apply_banding(s, boot_cfg.banding);
-        ov2640_apply_timing(s, boot_cfg.clkdiv, boot_cfg.night);
+        ov2640_apply_timing(s, boot_cfg.clkdiv, boot_cfg.night,
+                            boot_cfg.aec != 0);
 
         // BẬT TỰ ĐỘNG ĐỂ CAMERA TỰ CÂN BẰNG ĐỘ SÁNG THEO MÔI TRƯỜNG
         s->set_exposure_ctrl(s, 1);
@@ -1269,13 +1290,17 @@ bool camera_init(esp_video_capture_t* cap)
 
         // 5. ÁP DỤNG CẤU HÌNH TỪ KHO CHUNG (mặc định, có thể chỉnh từ xa qua TCP)
         cam_config_t cfg;
-        camera_config_get(&cfg);
+        /* Lấy + xoá dirty trong MỘT lần khoá: nếu CFG mới đến sau bước này,
+         * cờ dirty vẫn còn và task capture sẽ áp dụng ngay vòng kế tiếp; nếu
+         * CFG mới đến trong lúc init (vd. lúc chờ AEC 1500 ms) thì lấy bản mới
+         * nhất thay vì áp bản cũ rồi xoá mất cấu hình mới. */
+        if (!camera_config_take_pending(&cfg))
+            camera_config_get(&cfg);
         cam_config_sanitize(&cfg);
         /* Nếu esp_camera_init đã dựng đúng framesize chuẩn này thì KHÔNG gọi
          * set_framesize() nữa (tránh đổi PLL/xung giữa lúc DMA đang chạy). */
         bool geometry_done = ((int)cap->config.frame_size == cfg.framesize);
         camera_apply_cfg(s, &cfg, geometry_done);
-        camera_config_take_pending(&cfg);   // đã áp dụng xong -> xoá cờ dirty
 
         // 6. Giữ con trỏ _sensor cho task capture dùng lại khi có cấu hình mới
         _sensor = s;

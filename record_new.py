@@ -82,20 +82,35 @@ def _preset(**overrides):
 FILTER_PRESETS = {
     "none":      _preset(),
     # Mặc định chất lượng cao cho HD (1280x720): khử nhiễu màu nhẹ + tăng nét
-    # trên kênh L. Giảm mạnh pc_denoise so với trước (40 -> 10) vì bilateral
-    # mạnh làm mờ chi tiết; ưu tiên ảnh nét, chỉ làm sạch hạt màu.
-    # Thay đổi so với trước: sharpen có threshold chống nhiễu + limit chống
-    # halo + hệ số 1.25, nên tăng nhẹ pc_sharpen để ảnh nét thực sự rõ hơn mà
-    # vẫn sạch hạt.
-    "hd":        _preset(pc_denoise=10, pc_clarity=20, pc_sharpen=55,
-                         pc_clahe=0),
+    # trên kênh L. Đo live A/B trên frame HD 1280x400 (night=1, gain 1, cảnh
+    # nhiều chi tiết bàn phím): tăng từ (denoise 10, clarity 20, sharpen 55)
+    # lên (15, 25, 80) cho Laplacian ×1.30 (71.9 -> 93.8), nhiễu residual chỉ
+    # ×1.13 (1.78 -> 2.01), chroma noise giảm nhẹ (0.54 -> 0.52), FPS/CPU
+    # không đổi (24.8 ms/frame 1280x400, 45.2 ms 1280x720). Denoise 15 làm sạch
+    # hạt trước khi sharpen nên vẫn giữ viền nét, không tạo quầng rõ.
+    # Sensor DSP sharpness vẫn để 0: đo A/B có kiểm soát cho thấy +1 (0x04)
+    # không nét hơn 0 (0x02) mà còn giảm nhẹ gradient (13.78 -> 13.45) còn +2
+    # (0x10) tạo quầng mạnh (residual 1.26 -> 2.57). Nét nên làm ở PC.
+    # Mặc định sáng hơn: brightness +8 + gamma 90% (LUT trên kênh Y, không lệch
+    # màu) — đo trên frame live 1280×400: mean 54.8 -> 71.5 (+30%), p99 151 ->
+    # 167, pixel cháy sáng (>=250) chỉ 0.02% (không bệt highlight), độ nét/nhiễu
+    # giữ nguyên (Laplacian 60.9, residual 1.60, chroma 0.50). Kèm mask ưu tiên
+    # chi tiết giữa ảnh (giữa 100%, mép ~35%) và temporal IIR khi hiển thị.
+    "hd":        _preset(pc_bright=8, pc_gamma=90, pc_denoise=15,
+                         pc_clarity=25, pc_sharpen=80, pc_clahe=0),
     # Đo thực tế trên ảnh HD: CLAHE một mình kéo PSNR xuống ~18 dB (khuếch
     # đại nhiễu ô vuông/block thành đốm hạt khắp tường-trần) và làm ảnh gắt
     # hơn hẳn sharpen. Vậy các preset nét TẮT CLAHE; người dùng có thể bật
     # checkbox "Local contrast boost" thủ công nếu muốn.
-    "clarity":   _preset(pc_clarity=30, pc_sharpen=50, pc_denoise=20,
+    # Nét vừa phải: clarity tăng tương phản cục bộ (bán kính lớn), sharpen
+    # 45% giữ chi tiết mịn; so với trước giảm sharpen 50 -> 45 để không bị
+    # gắt/quầng trên nền nhiễu JPEG.
+    "clarity":   _preset(pc_clarity=30, pc_sharpen=45, pc_denoise=20,
                          pc_clahe=0),
-    "sharpen":   _preset(pc_clarity=30, pc_sharpen=85, pc_denoise=20,
+    # Nét mạnh hơn rõ rệt so với hd (clarity 25 + sharpen 100, denoise 20 để
+    # làm sạch hạt trước): vẫn một pass (chỉ > 100 mới chuyển 2 pass), limit
+    # halo 40 cấp xám nên viền mạnh không bị quầng trắng/đen.
+    "sharpen":   _preset(pc_clarity=25, pc_sharpen=100, pc_denoise=20,
                          pc_clahe=0),
     # Tùy chọn cho cảnh rất tối (không phải mặc định): nâng sáng bằng
     # gamma/độ sáng + khử nhiễu trước khi tăng nét. Tắt CLAHE vì clipLimit 2.5
@@ -114,12 +129,12 @@ DEFAULT_FILTER_MODE = "hd"
 # -> gamma + CLAHE + clarity + sharpen (tất cả trên kênh L để không lệch màu).
 # name, label, min, max, default
 PC_SLIDERS = [
-    ("pc_bright",   "Brightness",       -64,  64,   0),
+    ("pc_bright",   "Brightness",       -64,  64,   8),
     ("pc_contrast", "Contrast %",        50, 200, 100),
-    ("pc_gamma",    "Gamma %",           40, 250, 100),
-    ("pc_clarity",  "Clarity %",          0, 100,  15),
-    ("pc_sharpen",  "Sharpen %",          0, 150,  40),
-    ("pc_denoise",  "Denoise %",          0, 100,  10),
+    ("pc_gamma",    "Gamma %",           40, 250,  90),
+    ("pc_clarity",  "Clarity %",          0, 100,  25),
+    ("pc_sharpen",  "Sharpen %",          0, 150,  80),
+    ("pc_denoise",  "Denoise %",          0, 100,  15),
     ("pc_crop",     "Edge crop % (wide lens)", 0, 20, 0),
 ]
 PC_DEFAULTS = {name: default for name, _, _, _, default in PC_SLIDERS}
@@ -168,12 +183,16 @@ CFG_PARAMS = [
     ("xclk_mhz", "XCLK MHz (8 = quality; 12+ = faster, noise in dark)", 8, 20, 8, "xclk_mhz"),
     ("clk2x", "Internal 2x clock (CLKRC bit7)", 0, 1, 1, "clk2x"),
     ("clkdiv", "Sensor clock divider (clkdiv)", 0, 7, 0, "clkdiv"),
-    ("night", "Night mode / dummy frames", 0, 3, 0, "night"),
+    # night=1: bật auto-frame-rate + extra lines (0x2D/0x2E) của OV2640 để AEC
+    # kéo dài phơi sáng thay vì đẩy gain khi thiếu sáng -> giảm hạt/grain và
+    # giảm kích thước JPEG (đo live: gain 49 -> 4-9, JPEG ~50 KB -> ~31 KB).
+    # Chỉ có tác dụng khi aec=1; firmware tự ép night=0 khi aec=0.
+    ("night", "Night mode / dummy frames", 0, 3, 1, "night"),
     ("banding", "Banding filter (50/60 Hz)", 0, 1, 0, "banding"),
     ("crop_left", "Left", 0, 1600, 0, "crop_left"),
     ("crop_right", "Right", 0, 1600, 1279, "crop_right"),
-    ("crop_top", "Top", 0, 1200, 719, "crop_top"),
-    ("crop_bottom", "Bottom", 0, 1200, 0, "crop_bottom"),
+    ("crop_top", "Top", 0, 1200, 420, "crop_top"),
+    ("crop_bottom", "Bottom", 0, 1200, 180, "crop_bottom"),
 ]
 
 SLIDERS = [
@@ -192,18 +211,38 @@ SEND_LIMITS = {send_key: (lo, hi) for _name, _label, lo, hi, _default, send_key 
 # Crop (áp trên cửa sổ DSP OV2640 ở ESP32) theo TỌA ĐỘ TUYỆT ĐỐI trên khung
 # RAW của resolution: Left < Right, Bottom < Top, mỗi giá trị trong
 # [0, width-1] / [0, height-1]. Bottom/Top tính từ ĐÁY khung RAW (trục Y hướng
-# lên); tọa độ trên ảnh RAW trước khi xoay hiển thị. Mặc định full khung:
-# Left=0, Right=width-1, Bottom=0, Top=height-1 (ví dụ 1024x768 -> Left 0,
-# Right 1023, Bottom 0, Top 767). Firmware đặt cửa sổ crop + output JPEG nhỏ
-# hơn trên cảm biến (stream đúng vùng crop để giảm byte/frame, tăng FPS); PC
-# chỉ xoay + tự phóng to giữ tỉ lệ cho vừa khung landscape (prepare_display_frame).
-# Thứ tự hiển thị: Left, Right, Bottom, Top.
+# lên); tọa độ trên ảnh RAW trước khi xoay hiển thị. Mặc định mới: dải giữa
+# Bottom=180, Top=420 (HD 1280x720 -> Left 0, Right 1279, Bottom 180, Top 420
+# = 1280×240; XGA 1024x768 -> 0/1023/180/420 = 1024×240; VGA 640x480 ->
+# 0/639/180/420 = 640×240); resolution có chiều cao <= 420 (không chứa được
+# Top=420, tức 480x320 trở xuống) fallback full khung 0..h-1. Giá trị
+# toàn 0 vẫn được firmware/PC coi là full khung. Firmware đặt cửa sổ crop +
+# output JPEG nhỏ hơn trên cảm biến (stream đúng vùng crop để giảm byte/frame,
+# tăng FPS); PC chỉ xoay + tự phóng to giữ tỉ lệ cho vừa khung landscape
+# (prepare_display_frame). Thứ tự hiển thị: Left, Right, Bottom, Top.
 CROP_SIDES = [
     ("crop_left",   "Left"),
     ("crop_right",  "Right"),
     ("crop_bottom", "Bottom"),
     ("crop_top",    "Top"),
 ]
+
+
+def _default_crop_for_dims(width, height):
+    """Mặc định crop (left, right, bottom, top) cho frame RAW WxH.
+
+    Bottom=180, Top=420 khi frame đủ cao (> 420); ví dụ HD 1280x720 ->
+    (0, 1279, 180, 420), XGA 1024x768 -> (0, 1023, 180, 420), VGA 640x480 ->
+    (0, 639, 180, 420). Frame thấp hơn (480x320 trở xuống) không chứa được dải
+    này nên dùng full khung (0, w-1, 0, h-1).
+    """
+    w = max(1, int(width))
+    h = max(1, int(height))
+    bottom = int(DEFAULTS["crop_bottom"])
+    top = int(DEFAULTS["crop_top"])
+    if 0 <= bottom < top <= h - 1:
+        return 0, w - 1, bottom, top
+    return 0, w - 1, 0, h - 1
 
 
 
@@ -332,7 +371,7 @@ SEND_MIN_INTERVAL = 1.0
 
 # Lưu cấu hình UI (tham số cảm biến + xử lý ảnh PC) ra JSON để lần mở sau giữ
 # nguyên thông số. Có thể ghi đè đường dẫn bằng ESP32CAM_SETTINGS_FILE.
-SETTINGS_VERSION = 9        # tăng khi đổi bộ mặc định để bỏ qua file cấu hình cũ
+SETTINGS_VERSION = 12       # tăng khi đổi bộ mặc định để bỏ qua/nâng file cấu hình cũ
 SETTINGS_FILE = os.environ.get(
     "ESP32CAM_SETTINGS_FILE",
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -340,9 +379,150 @@ SETTINGS_FILE = os.environ.get(
 SETTINGS_SAVE_DEBOUNCE_MS = 400
 
 
+def _migrate_settings(data):
+    """Chuẩn hoá settings cũ theo version; trả None nếu phải bỏ toàn bộ.
+
+    - < 9: cấu hình cũ sai lệch nhiều (resolution/q/CLAHE/crop...) -> bỏ, dùng
+      mặc định mới.
+    - 9 -> 10: giữ nguyên crop/xoay/preset người dùng đã chọn, chỉ nâng
+      ``night`` từ mặc định cũ 0 lên 1 (auto extra lines giảm gain/nhiễu).
+    - 10 -> 11: nâng mức làm nét PC cũ (preset hd/sharpen cũ, hoặc custom
+      trùng đúng thông số hd/sharpen cũ) lên bộ lọc mới rõ hơn; giữ nguyên
+      crop/xoay/ánh sáng/tương phản/gamma/clahe và mọi thiết lập cảm biến.
+    - 11 -> 12: đặt mặc định mới — crop đang full khung cũ (hoặc toàn 0) hoặc
+      dải trung gian 320/480 chưa phát hành được đổi sang dải giữa
+      Bottom=180/Top=420 (theo resolution hiện tại); preset hd và custom kiểu
+      hd cũ (15/25/80, brightness 0/-1, gamma 100) được nâng độ sáng mặc định
+      brightness=8, gamma=90 (giữ crop tùy chỉnh, xoay, cảm biến và các thông
+      số PC khác).
+    """
+    if not isinstance(data, dict):
+        return None
+    try:
+        version = int(data.get("version", 1) or 1)
+    except (TypeError, ValueError):
+        return None
+    if version < 9:
+        return None
+    if version < SETTINGS_VERSION:
+        data = dict(data)
+        if version < 10:
+            sensor = data.get("sensor")
+            if isinstance(sensor, dict):
+                sensor = dict(sensor)
+                try:
+                    night = int(sensor.get("night", 0) or 0)
+                except (TypeError, ValueError):
+                    night = 0
+                if night == 0:
+                    sensor["night"] = DEFAULTS["night"]
+                data["sensor"] = sensor
+        if version < 11:
+            pc = data.get("pc")
+            if isinstance(pc, dict):
+                pc = dict(pc)
+                flt = data.get("filter")
+                new_preset = None
+                if flt in ("hd", "sharpen"):
+                    new_preset = FILTER_PRESETS[flt]
+                else:
+                    try:
+                        legacy = (int(pc.get("pc_denoise", -1)),
+                                  int(pc.get("pc_clarity", -1)),
+                                  int(pc.get("pc_sharpen", -1)))
+                    except (TypeError, ValueError):
+                        legacy = None
+                    if legacy == (10, 20, 55):
+                        new_preset = FILTER_PRESETS["hd"]
+                    elif legacy == (20, 25, 70):
+                        new_preset = FILTER_PRESETS["sharpen"]
+                if new_preset is not None:
+                    for key in ("pc_denoise", "pc_clarity", "pc_sharpen"):
+                        pc[key] = int(new_preset[key])
+                data["pc"] = pc
+        if version < 12:
+            sensor = data.get("sensor")
+            if isinstance(sensor, dict):
+                sensor = dict(sensor)
+                try:
+                    fs = int(sensor.get("framesize", DEFAULTS["framesize"]))
+                except (TypeError, ValueError):
+                    fs = DEFAULTS["framesize"]
+                width, height = _framesize_shape(fs)
+                try:
+                    left = int(sensor.get("crop_left", 0) or 0)
+                    right = int(sensor.get("crop_right", 0) or 0)
+                    bottom = int(sensor.get("crop_bottom", 0) or 0)
+                    top = int(sensor.get("crop_top", 0) or 0)
+                    edges_full = (left == 0 and right == width - 1)
+                    legacy_default = (
+                        (left == 0 and right == 0 and
+                         bottom == 0 and top == 0) or
+                        (edges_full and bottom == 0 and top == height - 1) or
+                        # Dải giữa 320/480 từ bản trung gian trước khi chốt
+                        # mặc định 180/420 -> nâng tiếp sang mặc định mới.
+                        (edges_full and bottom == 320 and top == 480))
+                except (TypeError, ValueError):
+                    legacy_default = False
+                if legacy_default:
+                    left, right, bottom, top = _default_crop_for_dims(
+                        width, height)
+                    sensor["crop_left"] = left
+                    sensor["crop_right"] = right
+                    sensor["crop_bottom"] = bottom
+                    sensor["crop_top"] = top
+                data["sensor"] = sensor
+            pc = data.get("pc")
+            if isinstance(pc, dict):
+                pc = dict(pc)
+                preset = FILTER_PRESETS["hd"]
+                flt = data.get("filter")
+                try:
+                    trio = (int(pc.get("pc_denoise", -1)),
+                            int(pc.get("pc_clarity", -1)),
+                            int(pc.get("pc_sharpen", -1)))
+                except (TypeError, ValueError):
+                    trio = None
+                if flt == "hd":
+                    for key in ("pc_bright", "pc_contrast", "pc_gamma",
+                                "pc_denoise", "pc_clarity", "pc_sharpen",
+                                "pc_clahe"):
+                        pc[key] = int(preset[key])
+                elif trio in ((10, 20, 55), (15, 25, 80)):
+                    if trio == (10, 20, 55):
+                        for key in ("pc_denoise", "pc_clarity", "pc_sharpen"):
+                            pc[key] = int(preset[key])
+                    try:
+                        old_bright = int(pc.get("pc_bright", 0) or 0)
+                        old_gamma = int(pc.get("pc_gamma", 100) or 100)
+                    except (TypeError, ValueError):
+                        old_bright, old_gamma = 0, 100
+                    if old_bright in (0, -1) and old_gamma == 100:
+                        pc["pc_bright"] = int(preset["pc_bright"])
+                        pc["pc_gamma"] = int(preset["pc_gamma"])
+                data["pc"] = pc
+        data["version"] = SETTINGS_VERSION
+    return data
+
+
 # --------------------------------------------------------------------------
 # Xử lý ảnh phía client
 # --------------------------------------------------------------------------
+@lru_cache(maxsize=64)
+def _unsharp_lut(amount, threshold, limit):
+    """LUT 256 mục: độ lớn detail -> phần bổ sung (đã soft-threshold, scale, clip).
+
+    Nhờ làm tròn/clip trước trên bảng 256 mục, toàn bộ unsharp có ngưỡng/limit
+    chạy bằng phép toán uint8 SIMD của OpenCV (nhanh hơn nhiều so với tạo các
+    mảng int16/float32 trung gian cho từng frame HD).
+    """
+    m = np.arange(256, dtype=np.float32)
+    d = np.maximum(m - float(threshold), 0.0) * float(amount)
+    if limit > 0:
+        d = np.minimum(d, float(limit))
+    return np.clip(np.trunc(d), 0.0, 255.0).astype(np.uint8)
+
+
 def _unsharp_gray(gray, sigma, amount, threshold=0.0, limit=0.0):
     """Unsharp mask trên ảnh xám (kênh L): làm nét mà không lệch màu.
 
@@ -354,20 +534,15 @@ def _unsharp_gray(gray, sigma, amount, threshold=0.0, limit=0.0):
     blur = cv2.GaussianBlur(gray, (0, 0), sigma)
     if threshold <= 0 and limit <= 0:
         return cv2.addWeighted(gray, 1.0 + amount, blur, -amount, 0)
-    # int16 cho bước trừ/soft-threshold (nhanh gấp ~2 lần float32), sau đó
-    # mới chuyển float32 cho bước cộng có trọng số.
-    detail = np.subtract(gray, blur, dtype=np.int16)
-    mag = np.abs(detail)
-    if threshold > 0:
-        mag -= np.int16(round(float(threshold)))
-        np.maximum(mag, 0, out=mag)
-    detail = np.where(detail < 0, -mag, mag).astype(np.float32)
-    detail *= np.float32(amount)
-    if limit > 0:
-        np.clip(detail, -float(limit), float(limit), out=detail)
-    detail += gray
-    np.clip(detail, 0.0, 255.0, out=detail)
-    return detail.astype(np.uint8)
+    # gray - blur: dương thì cộng delta (sáng hơn), âm thì trừ delta (tối
+    # hơn); các phép add/subtract uint8 của OpenCV tự bão hoà 0..255.
+    delta = cv2.LUT(cv2.absdiff(gray, blur),
+                    _unsharp_lut(float(amount), float(threshold),
+                                 float(limit)))
+    pos_mask = cv2.compare(gray, blur, cv2.CMP_GT)
+    neg_mask = cv2.bitwise_not(pos_mask)
+    out = cv2.add(gray, cv2.bitwise_and(delta, pos_mask))
+    return cv2.subtract(out, cv2.bitwise_and(delta, neg_mask))
 
 
 
@@ -411,12 +586,14 @@ def _jpeg_dimensions(data):
 
 def _luma_adjust(frame, clahe=False, gamma_pct=100, clarity=0.0, sharpen=0.0,
                  sharpen_threshold=2.0, sharpen_limit=0.0, sharpen_radius=1.0,
-                 sharpen_iters=1):
+                 sharpen_iters=1, clarity_threshold=0.0, clarity_limit=0.0):
     """Các phép chỉnh độ sáng/độ rõ chỉ tác động kênh L (LAB).
 
     - gamma < 100%: sáng hơn (không kéo lệch màu như LUT trên cả BGR),
     - CLAHE: cân bằng sáng cục bộ, cứu vùng tối,
-    - clarity: unsharp bán kính lớn -> tăng tương phản cục bộ, ảnh "trong" hơn,
+    - clarity: unsharp bán kính lớn -> tăng tương phản cục bộ, ảnh "trong" hơn;
+      cũng có soft-threshold + limit như sharpen để không khuếch đại nhiễu
+      hạt/block và không tạo quầng ở cạnh tương phản mạnh,
     - sharpen: unsharp bán kính nhỏ -> làm nét chi tiết; soft-threshold
       (sharpen_threshold) để không khuếch đại nhiễu hạt/block JPEG, and
       limit (sharpen_limit) để chống halo ở cạnh tương phản mạnh.
@@ -435,7 +612,9 @@ def _luma_adjust(frame, clahe=False, gamma_pct=100, clarity=0.0, sharpen=0.0,
     if clahe:
         luma = _pc_clahe().apply(luma)
     if clarity > 0:
-        luma = _unsharp_gray(luma, 3.0, clarity)
+        luma = _unsharp_gray(luma, 3.0, clarity,
+                             threshold=max(0.0, float(clarity_threshold)),
+                             limit=max(0.0, float(clarity_limit)))
     if sharpen > 0:
         for _ in range(max(1, int(sharpen_iters))):
             luma = _unsharp_gray(luma, max(0.3, float(sharpen_radius)), sharpen,
@@ -471,6 +650,92 @@ def _pc_clahe():
     return cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
 
+@lru_cache(maxsize=1)
+def _temporal_kernel():
+    return np.ones((3, 3), dtype=np.uint8)
+
+
+_TEMPORAL_MAX_GAP = 1.5     # giây: mất frame lâu hơn thì không trộn frame cũ
+
+
+def _denoise_planes(y, cr, cb, denoise):
+    """Khử nhiễu trên 3 mặt phẳng YCrCb (dùng chung cho _denoise_color và
+    pipeline gộp apply_pc_image).
+
+    - Y: bilateral giữ cạnh, tăng dần theo denoise; d=3 cho mức nhẹ/vừa,
+      d=5 khi denoise > 35 để làm sạch nhiễu hạt gain cao.
+    - Cr/Cb: Gaussian mạnh hơn trước (nhiễu màu đốm hồng/xanh của OV2640 ở
+      gain cao rất khó chịu; mắt người nhạy với luma hơn nên hy sinh chroma).
+    """
+    dn = max(0, min(100, int(denoise)))
+    if dn <= 0:
+        return y, cr, cb
+    d = 5 if dn > 35 else 3
+    sigma_color = int(6 + dn * 0.45)   # dn=10 -> 10; 40 -> 24; 100 -> 51
+    y = cv2.bilateralFilter(y, d, sigma_color, 8)
+    sigma = 0.9 + dn / 35.0            # dn=10 -> 1.19; 40 -> 2.04; 100 -> 3.76
+    cr = cv2.GaussianBlur(cr, (0, 0), sigma)
+    cb = cv2.GaussianBlur(cb, (0, 0), sigma)
+    return y, cr, cb
+
+
+def _temporal_blend_ycc(y_raw, y, cr, cb, state, denoise, now=None):
+    """Khử nhiễu theo thời gian (temporal IIR) có phát hiện chuyển động.
+
+    Camera tĩnh + nguồn nhiễu hạt ngẫu nhiên: trộn frame đã khử nhiễu với frame
+    trước (trọng số ~0.25..0.55 cho Y, mạnh hơn cho Cr/Cb) làm giảm nhiễu đáng
+    kể mà gần như không tốn thêm CPU. Vùng có chuyển động (|Y - Y_prev| sau
+    blur > ngưỡng) được copy nguyên từ frame hiện tại (kèm dilate 1 px) để
+    không bị bóng/ghost.
+
+    state là dict thay đổi tại chỗ, lưu YCrCb trước bước chỉnh sáng/gamma/
+    sharpen để các tham số đó vẫn áp dụng đúng sau khi trộn.
+    """
+    if not isinstance(state, dict):
+        return y, cr, cb
+    dn = max(0, min(100, int(denoise)))
+    if dn <= 0:
+        state.clear()
+        return y, cr, cb
+    if not hasattr(cv2, "absdiff"):
+        return y, cr, cb
+    if now is None:
+        now = time.monotonic()
+    prev_y = state.get("y")
+    prev_cr = state.get("cr")
+    prev_cb = state.get("cb")
+    prev_t = state.get("t", 0.0)
+    shape_ok = (prev_y is not None and prev_y.shape == y.shape and
+                prev_cr is not None and prev_cr.shape == cr.shape and
+                prev_cb is not None and prev_cb.shape == cb.shape)
+    if shape_ok and 0.0 <= (now - prev_t) <= _TEMPORAL_MAX_GAP:
+        strength_y = min(0.65, 0.32 + dn * 0.0035)
+        strength_c = min(0.78, 0.40 + dn * 0.0038)
+        threshold = 12.0 + dn * 0.08
+        # So sánh Y đã khử nhiễu (không phải raw) để nhiễu hạt không làm
+        # mask tưởng là chuyển động và tắt temporal ở đúng vùng cần làm sạch.
+        diff = cv2.absdiff(y, prev_y)
+        diff = cv2.GaussianBlur(diff, (3, 3), 0)
+        mask = cv2.threshold(diff, threshold, 255, cv2.THRESH_BINARY)[1]
+        if cv2.countNonZero(mask):
+            mask = cv2.dilate(mask, _temporal_kernel())
+        else:
+            mask = None
+        y_cur, cr_cur, cb_cur = y, cr, cb
+        y = cv2.addWeighted(y_cur, 1.0 - strength_y, prev_y, strength_y, 0)
+        cr = cv2.addWeighted(cr_cur, 1.0 - strength_c, prev_cr, strength_c, 0)
+        cb = cv2.addWeighted(cb_cur, 1.0 - strength_c, prev_cb, strength_c, 0)
+        if mask is not None:
+            cv2.copyTo(y_cur, mask, y)
+            cv2.copyTo(cr_cur, mask, cr)
+            cv2.copyTo(cb_cur, mask, cb)
+    state["y"] = y.copy()
+    state["cr"] = cr.copy()
+    state["cb"] = cb.copy()
+    state["t"] = now
+    return y, cr, cb
+
+
 def _denoise_color(img, denoise):
     """Khử nhiễu giữ cạnh theo YCrCb (nhiễu màu và nhiễu sáng khác nhau).
 
@@ -485,24 +750,70 @@ def _denoise_color(img, denoise):
         return img
     ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
     y, cr, cb = cv2.split(ycrcb)
-    # d=3 đủ làm phẳng hạt nhẹ mà giữ cạnh tốt và nhanh; chỉ tăng lên d=5
-    # khi người dùng kéo denoise mạnh (>50) để làm sạch nhiễu gain cao.
-    d = 5 if dn > 50 else 3
-    y = cv2.bilateralFilter(y, d, int(8 + dn * 0.25), 8)
-    sigma = 0.8 + dn / 50.0          # dn=10 -> 1.0; dn=40 -> 1.6; dn=100 -> 2.8
-    cr = cv2.GaussianBlur(cr, (0, 0), sigma)
-    cb = cv2.GaussianBlur(cb, (0, 0), sigma)
+    y, cr, cb = _denoise_planes(y, cr, cb, dn)
     return cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
 
 
-def apply_pc_image(frame, p):
+# ---- Ưu tiên chi tiết vùng giữa ảnh ----
+# Clarity + sharpen đầy đủ ở giữa (mask 255); giảm mượt còn ~35% ở mép/góc.
+# Ống kính 160° bị mờ/méo ở rìa nên tăng nét mạnh ở rìa chỉ khuếch đại nhiễu
+# JPEG/quầng; dồn chi tiết vào giữa giữ chủ thể nét mà rìa vẫn sạch.
+_CENTER_EDGE_WEIGHT = 0.35
+_CENTER_FULL_RADIUS = 0.40
+_CENTER_FALLOFF_RADIUS = 1.10
+
+
+@lru_cache(maxsize=8)
+def _center_detail_masks(height, width):
+    """Cặp trọng số float32 (giữa, mép) cho cv2.blendLinear.
+
+    Bán kính chuẩn hoá theo nửa rộng/nửa cao (elip) nên với khung 1280×400
+    vùng giữa đầy đủ là elip ~512×160 px, rồi giảm mượt tới mép; gốc ảnh còn
+    35% cường độ clarity/sharpen. Cache theo kích thước frame để không tạo lại
+    mask mỗi frame.
+    """
+    h = max(1, int(height))
+    w = max(1, int(width))
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    radius = np.sqrt(xx * xx + yy * yy)
+    t = np.clip((radius - _CENTER_FULL_RADIUS) /
+                (_CENTER_FALLOFF_RADIUS - _CENTER_FULL_RADIUS), 0.0, 1.0)
+    t = t * t * (3.0 - 2.0 * t)      # smoothstep: không thấy đường chuyển
+    center = (1.0 - (1.0 - _CENTER_EDGE_WEIGHT) * t).astype(np.float32)
+    return center, (1.0 - center).astype(np.float32)
+
+
+def _center_detail_mask(height, width):
+    """Mask uint8 (H, W) để kiểm tra/trực quan: 255 giữa, ~89 mép/góc."""
+    center, _ = _center_detail_masks(height, width)
+    return np.round(center * 255.0).astype(np.uint8)
+
+
+def _blend_center_detail(base, enhanced, masks):
+    """Trộn base/enhanced theo cặp trọng số float32 bằng SIMD (0.6 ms HD)."""
+    center, edge = masks
+    if hasattr(cv2, "blendLinear"):
+        return cv2.blendLinear(base, enhanced, edge, center)
+    center_u8 = np.round(center * 255.0).astype(np.uint8)
+    edge_u8 = cv2.bitwise_not(center_u8)
+    return cv2.add(cv2.multiply(enhanced, center_u8, scale=1.0 / 255.0),
+                   cv2.multiply(base, edge_u8, scale=1.0 / 255.0))
+
+
+def apply_pc_image(frame, p, temporal=None):
     """Pipeline xử lý phía PC. p là dict các tham số pc_* (xem PC_SLIDERS).
 
     Thứ tự: crop mép ống kính -> khử nhiễu giữ cạnh (YCrCb: bilateral Y +
-    blur Cr/Cb) -> sáng/tương phản -> gamma + CLAHE + clarity + sharpen
-    (một lần chuyển LAB, chỉ sửa kênh L).
-    Denoise đứng trước bước tăng sáng để không khuếch đại nhiễu; sharpen đứng
-    cuối để không bị các bước sau làm mờ lại.
+    blur Cr/Cb) -> temporal khử nhiễu theo thời gian (nếu temporal là dict) ->
+    sáng/tương phản -> gamma + CLAHE + clarity + sharpen (trên kênh Y) ->
+    trộn clarity/sharpen theo mask ưu tiên giữa ảnh (giữa 100%, mép ~35%).
+
+    Gộp toàn bộ trong một lần chuyển BGR <-> YCrCb thay vì YCrCb rồi LAB
+    (tiết kiệm ~2 lần convert/frame HD, đủ chỗ cho temporal + denoise mạnh hơn
+    mà FPS không giảm). Denoise chạy trước khi tăng sáng để không khuếch đại
+    nhiễu; sharpen chạy cuối để không bị các bước sau làm mờ lại.
+    temporal=None giữ nguyên hành vi thuần ảnh (dùng cho test/ghi MP4).
     """
     if frame is None:
         return frame
@@ -518,6 +829,7 @@ def apply_pc_image(frame, p):
         gamma_pct = max(40, min(250, int(p.get("pc_gamma", 100))))
         clarity = max(0, min(100, int(p.get("pc_clarity", 0))))
         sharpen = max(0, min(150, int(p.get("pc_sharpen", 0))))
+        clahe_on = bool(int(p.get("pc_clahe", 0)))
 
         # 1. Cắt viền: ống kính 160° làm mép phóng đại + méo barrel nặng
         if crop > 0:
@@ -526,37 +838,52 @@ def apply_pc_image(frame, p):
             if cut > 0 and h - 2 * cut > 0 and w - 2 * cut > 0:
                 img = img[cut:h - cut, cut:w - cut]
 
-        # 2. Khử nhiễu giữ cạnh theo YCrCb (luma bilateral + chroma blur)
+        # 2. Một lần chuyển sang YCrCb cho cả denoise + chỉnh sáng/nét.
+        need_ycc = (denoise > 0 or bright != 0 or contrast != 100 or
+                    gamma_pct != 100 or clahe_on or clarity > 0 or sharpen > 0)
+        if not need_ycc:
+            if isinstance(temporal, dict):
+                temporal.clear()
+            return img
+        ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = cv2.split(ycrcb)
+        y_raw = y
         if denoise > 0:
-            img = _denoise_color(img, denoise)
-
-        # 3. Sáng / tương phản bằng LUT (xoay quanh xám 128, nhanh hơn
-        #    convertScaleAbs trên 3 kênh và không kéo lệch sắc độ)
+            y, cr, cb = _denoise_planes(y, cr, cb, denoise)
+            if isinstance(temporal, dict):
+                y, cr, cb = _temporal_blend_ycc(
+                    y_raw, y, cr, cb, temporal, denoise)
+        elif isinstance(temporal, dict):
+            temporal.clear()
         if bright != 0 or contrast != 100:
-            img = cv2.LUT(img, _pc_bright_contrast_lut(bright, contrast))
-
-        # 4. Gamma + CLAHE + clarity + sharpen trên kênh L (không lệch màu).
-        #    Ngưỡng sharpen tăng để không khuếch đại hạt/block JPEG còn sót;
-        #    limit (halo suppression) tăng theo cường độ làm nét. Hệ số sharpen
-        #    nhẹ nhàng hơn trước (amount = pct/100 * 1.25, cũ là 1.0) để nét
-        #    rõ hơn nhưng không gắt/quầng.
-        #    Nếu pc_sharpen > 100 (rất nét): lặp 2 lần với ngưỡng cao hơn để
-        #    tăng chi tiết mịn mà không phóng đại hạt nhiễu thành quầng.
+            y = cv2.LUT(y, _pc_bright_contrast_lut(bright, contrast))
         sharpen_threshold = 2.0 + denoise / 50.0
         sharpen_limit = 16.0 + 24.0 * (sharpen / 100.0)
+        clarity_threshold = 2.0 + denoise / 50.0
+        clarity_limit = 12.0 + 12.0 * (clarity / 100.0)
         iters = 2 if sharpen > 100 else 1
-        img = _luma_adjust(
-            img,
-            clahe=bool(int(p.get("pc_clahe", 0))),
-            gamma_pct=gamma_pct,
-            clarity=clarity / 100.0 * 1.2,
-            sharpen=sharpen / 100.0 * 1.25 / (1.6 if iters > 1 else 1.0),
-            sharpen_threshold=sharpen_threshold + (0.8 if iters > 1 else 0.0),
-            sharpen_limit=sharpen_limit,
-            sharpen_radius=0.9 if iters > 1 else 1.0,
-            sharpen_iters=iters)
-
-        return img
+        if gamma_pct != 100:
+            y = cv2.LUT(y, _pc_gamma_lut(gamma_pct))
+        if clahe_on:
+            y = _pc_clahe().apply(y)
+        y_detail_base = y
+        if clarity > 0:
+            y = _unsharp_gray(y, 3.0, clarity / 100.0 * 1.2,
+                              threshold=max(0.0, float(clarity_threshold)),
+                              limit=max(0.0, float(clarity_limit)))
+        if sharpen > 0:
+            amount = sharpen / 100.0 * 1.25 / (1.6 if iters > 1 else 1.0)
+            for _ in range(iters):
+                y = _unsharp_gray(
+                    y, 0.9 if iters > 1 else 1.0, amount,
+                    threshold=max(0.0, float(sharpen_threshold) +
+                                  (0.8 if iters > 1 else 0.0)),
+                    limit=max(0.0, float(sharpen_limit)))
+        if clarity > 0 or sharpen > 0:
+            y = _blend_center_detail(
+                y_detail_base, y,
+                _center_detail_masks(y.shape[0], y.shape[1]))
+        return cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
     except cv2.error:
         return frame          # lỗi xử lý -> trả ảnh gốc, không làm chết UI
 
@@ -564,6 +891,27 @@ def apply_pc_image(frame, p):
 # --------------------------------------------------------------------------
 # Hiển thị: xoay khung hình + tự phóng to vùng crop giữ đúng tỉ lệ
 # --------------------------------------------------------------------------
+def _choose_record_fps(measured_fps, target_fps):
+    """Chọn FPS ghi MP4 theo FPS đo thực tế (1..30), có fallback target.
+
+    Không dùng ngưỡng cũ ``measured >= 5``: HD mặc định trên link yếu chỉ
+    ~3 fps, nếu rơi về target 20 thì file phát nhanh gấp ~6 lần. Chỉ fallback
+    target khi chưa đo được FPS (<= 0) hoặc giá trị không hợp lệ.
+    """
+    try:
+        target = int(round(float(target_fps)))
+    except (TypeError, ValueError):
+        target = 15
+    target = max(1, min(30, target))
+    try:
+        measured = float(measured_fps)
+    except (TypeError, ValueError):
+        measured = 0.0
+    if not (measured > 0.0):
+        return target
+    return max(1, min(30, int(round(measured))))
+
+
 def _rotate_view(frame, rotate_deg):
     """Xoay hiển thị theo chiều kim đồng hồ (0/90/180/270 độ)."""
     try:
@@ -912,7 +1260,21 @@ class CameraLink:
             self.video_conn = None
             self.video_connected = False
         _close_sock(sock)
+        self._clear_frames()
         self.ctrl_abort()
+
+    def _clear_frames(self):
+        """Bỏ mọi frame còn trong queue (đổi phiên video hoặc mất kết nối).
+
+        Queue dùng chung cho mọi phiên nên phải xoá khi bắt đầu phiên mới:
+        frame của phiên cũ có thể có kích thước/cấu hình khác và làm hỏng
+        ảnh hiển thị hoặc file MP4 nếu bị trộn với phiên mới.
+        """
+        try:
+            while True:
+                self.frames.get_nowait()
+        except queue.Empty:
+            pass
 
     @staticmethod
     def _get_local_ip():
@@ -1130,6 +1492,10 @@ class CameraLink:
                 old_conn = self.video_conn
                 self.video_conn = conn
                 self.video_connected = True
+                # Xoá frame của phiên cũ ngay khi giành quyền sở hữu queue.
+                # Làm trong cùng lock với việc đổi video_conn để frame cuối
+                # của phiên cũ không thể lọt vào queue sau khi đã xoá.
+                self._clear_frames()
             # Chỉ giữ một phiên video: ESP32 mở kết nối mới trước khi kết nối cũ
             # kịp đóng -> đóng socket cũ để thread cũ thoát và không ghi đè
             # trạng thái của phiên mới.
@@ -1189,15 +1555,22 @@ class CameraLink:
                         continue
                     last_seq = seq
 
-                try:
-                    self.frames.put_nowait(jpeg)
-                except queue.Full:
-                    # Bỏ frame cũ nhất rồi thử lại; vẫn đầy thì bỏ frame mới
+                # Chỉ phiên hiện tại được đẩy frame vào queue dùng chung. Nếu
+                # phiên này đã bị phiên mới thay thế trong lúc đọc/kiểm tra
+                # JPEG thì dừng, tránh trộn frame cũ (kích thước/cấu hình khác)
+                # vào phiên mới hoặc ghi nhầm vào file MP4.
+                with self.video_conn_lock:
+                    if self.video_conn is not conn:
+                        break
                     try:
-                        self.frames.get_nowait()
                         self.frames.put_nowait(jpeg)
-                    except (queue.Empty, queue.Full):
-                        pass
+                    except queue.Full:
+                        # Bỏ frame cũ nhất rồi thử lại; vẫn đầy thì bỏ frame mới
+                        try:
+                            self.frames.get_nowait()
+                            self.frames.put_nowait(jpeg)
+                        except (queue.Empty, queue.Full):
+                            pass
         except socket.timeout:
             self._status(f"No video data for {VIDEO_STALL_TIMEOUT:.0f} s — "
                          f"disconnecting so ESP32 can reconnect")
@@ -1405,6 +1778,7 @@ class ControlPanel:
         self.last_frame = None
         self.last_frame_size = None    # (w, h) từ JPEG gần nhất, kể cả khi không decode
         self.last_stat_res = None      # "240x240" từ dòng STAT gần nhất
+        self._temporal_state = {}      # temporal IIR cho khử nhiễu hiển thị
         self.filter_mode = DEFAULT_FILTER_MODE
         self.view_rotate = DEFAULT_VIEW_ROTATE
         self._applying_preset = False   # preset đang ghi giá trị, không phải user
@@ -1817,12 +2191,19 @@ class ControlPanel:
             return 0
 
     def _init_crop_defaults(self):
-        """Mặc định full khung: Left=0, Right=w-1, Bottom=0, Top=h-1.
-        Ví dụ 1024x768 -> Left 0, Right 1023, Bottom 0, Top 767."""
-        self.crop_vars["crop_left"].set("0")
-        self.crop_vars["crop_bottom"].set("0")
-        self.crop_vars["crop_right"].set(str(self._crop_limit("crop_right")))
-        self.crop_vars["crop_top"].set(str(self._crop_limit("crop_top")))
+        """Mặc định dải giữa: Bottom=180, Top=420, Left=0, Right=w-1.
+
+        Ví dụ HD 1280x720 -> Left 0, Right 1279, Bottom 180, Top 420 (cao 240);
+        XGA 1024x768 -> 0/1023/180/420; VGA 640x480 -> 0/639/180/420.
+        Resolution thấp (h <= 420, tức 480x320 trở xuống) fallback full khung
+        (0/w-1/0/h-1).
+        """
+        w, h = self._resolution_dims()
+        left, right, bottom, top = _default_crop_for_dims(w, h)
+        self.crop_vars["crop_left"].set(str(left))
+        self.crop_vars["crop_right"].set(str(right))
+        self.crop_vars["crop_bottom"].set(str(bottom))
+        self.crop_vars["crop_top"].set(str(top))
 
     def _enforce_crop_pair(self, a, b, edited=None):
         """Đảm bảo 0 <= a < b <= limit cho cặp (Left, Right) / (Bottom, Top).
@@ -1881,7 +2262,18 @@ class ControlPanel:
             return      # ô nhập còn đang dựng
         w, h = self._resolution_dims()
         if not self._crop_enabled():
-            self.crop_hint.config(text=f"Crop off → {w}×{h} (1.00×)")
+            left, right, bottom, top = _sanitize_crop(
+                w, h,
+                self._crop_int("crop_left"), self._crop_int("crop_right"),
+                self._crop_int("crop_bottom"), self._crop_int("crop_top"))
+            if (left, right, bottom, top) != (0, w - 1, 0, h - 1):
+                # Có tọa độ crop đã lưu nhưng checkbox đang tắt -> nói rõ là
+                # ESP32 sẽ nhận full frame, tránh tưởng crop đã được áp dụng.
+                self.crop_hint.config(
+                    text=f"Crop OFF → gửi full {w}×{h} (bỏ qua crop "
+                         f"{left}..{right}, {bottom}..{top}; tick Enable crop)")
+            else:
+                self.crop_hint.config(text=f"Crop off → {w}×{h} (1.00×)")
             return
         left, right, bottom, top = _sanitize_crop(
             w, h,
@@ -2032,15 +2424,8 @@ class ControlPanel:
                 data = json.load(f)
         except (OSError, ValueError):
             return False
-        if not isinstance(data, dict):
-            return False
-        try:
-            version = int(data.get("version", 1) or 1)
-        except (TypeError, ValueError):
-            return False
-        # File cấu hình cũ (v1/v2: XGA/240x240/400x296, CLAHE mạnh, q26...) sẽ
-        # kéo cấu hình sai xuống ESP32; bỏ qua để dùng default HD mới rồi ghi lại v3.
-        if version < SETTINGS_VERSION:
+        data = _migrate_settings(data)
+        if data is None:
             return False
 
         sensor = data.get("sensor")
@@ -2507,7 +2892,8 @@ class ControlPanel:
         except Exception as exc:        # ô nhập rác không được làm sập UI
             self._set_status(f"Invalid value: {exc}")
             return
-        if not self._crop_enabled():
+        crop_on = self._crop_enabled()
+        if not crop_on:
             # Checkbox tắt: vẫn giữ giá trị trong UI/settings, nhưng gửi toàn
             # khung (Left=0, Right=w-1, Bottom=0, Top=h-1) xuống ESP32.
             w, h = self._resolution_dims()
@@ -2528,8 +2914,11 @@ class ControlPanel:
             self.send_button.config(text="Send")
         except (AttributeError, tk.TclError):
             pass
-        self._set_status("Configuration sent: " +
-                         " ".join(f"{k}={v}" for k, v in list(params.items())[:4]) + " ...")
+        crop_note = "" if crop_on else " (crop OFF -> full frame)"
+        self._set_status("Configuration sent" + crop_note + ": " +
+                         " ".join(f"{k}={v}" for k, v in list(params.items())[:4]) +
+                         f" ... crop={params['crop_left']},{params['crop_right']},"
+                         f"{params['crop_top']},{params['crop_bottom']}")
 
     def reset_defaults(self):
         for name, _, _, _, default in SLIDERS:
@@ -2612,10 +3001,9 @@ class ControlPanel:
             target = max(1, int(self.vars["fps"].get()))
         except (KeyError, tk.TclError, ValueError):
             target = 15
-        # Dùng FPS đo được nếu đã ổn định (thiếu sáng nên FPS thật thường thấp
-        # hơn mức đặt); nhờ vậy file MP4 phát đúng tốc độ thực tế.
-        self.record_fps = (int(round(self.fps_measured))
-                           if self.fps_measured >= 5 else target)
+        # Dùng FPS đã đo (kể cả ~2-4 fps HD trên link yếu) để file MP4 phát
+        # đúng tốc độ thực; chỉ fallback target khi chưa có số đo.
+        self.record_fps = _choose_record_fps(self.fps_measured, target)
         self.record_frames = 0
         self.record_t0 = time.time()
         self._size_warned = False
@@ -2858,7 +3246,8 @@ class ControlPanel:
         except Exception:
             img = frame
         try:
-            return apply_pc_image(img, self._pc_params())
+            return apply_pc_image(img, self._pc_params(),
+                                  temporal=getattr(self, "_temporal_state", None))
         except Exception:
             return img
 
@@ -3034,6 +3423,11 @@ class ControlPanel:
             if not self.link.video_connected and self.last_frame is not None:
                 self.last_frame = None
                 self._new_frame = True
+            if not self.link.video_connected:
+                try:
+                    self._temporal_state.clear()
+                except Exception:
+                    pass
 
             # Tự bắt đầu/dừng theo cửa sổ giờ (~1 giây/lần bên trong _tick_schedule).
             self._tick_schedule()
